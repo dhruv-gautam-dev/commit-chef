@@ -313,7 +313,7 @@ Every AI edit must pass automated AST checks before validation:
 ### 7. Security & GitHub Rules
 
 - **Never commit `.env` files or API keys** to the repository. Store keys only in GitHub Secrets (`OPENAI_API_KEY`, `OPENAI_MODEL`, and optional `OPENAI_BASE_URL`).
-- **One open PR at a time:** Merge or close the open `commit-chef` PR before expecting the next daily run (it automatically skips if an open PR has label `commit-chef` or branch prefix `commit-chef/`).
+- **Parallel PRs allowed by default:** Even if an earlier `commit-chef` PR is still open, `commit-chef` skips functions already recorded on `optimizer-state`, picks the next unprocessed function, and opens a new PR on its own branch (duplicate open PRs for the same branch are skipped automatically). Set `skip_if_pr_open: true` in the workflow if you prefer at most one open PR at a time.
 - **Never commit directly to `main`:** `commit-chef` always pushes to `commit-chef/<function>-<short-hash>` and opens a PR for human review.
 - **Leave `optimizer-state` unprotected:** Do not add branch protection rules to `optimizer-state` so the workflow can update `state.json`.
 - **Actions permissions:** Every target repo must enable **Read and write permissions** and **Allow GitHub Actions to create and approve pull requests**.

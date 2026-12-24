@@ -32,10 +32,20 @@ on:
         required: false
         type: boolean
         default: false
+      skip_if_pr_open:
+        description: "Skip run if a commit-chef PR is already open (default: false)"
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       dry_run:
         description: "Run with a fake offline LLM response without pushing or opening a PR"
+        required: false
+        type: boolean
+        default: false
+      skip_if_pr_open:
+        description: "Skip run if a commit-chef PR is already open (default: false)"
         required: false
         type: boolean
         default: false
@@ -90,19 +100,20 @@ jobs:
           ref: ${{ inputs.base_branch || 'main' }}
           persist-credentials: false
 
-      - name: Preflight (skip if optimizer PR already open & fetch state branch)
+      - name: Preflight (fetch state branch & optionally skip if PR already open)
         id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          SKIP_IF_PR_OPEN: ${{ inputs.skip_if_pr_open && 'true' || 'false' }}
         run: |
           set -euo pipefail
           open_count="$(
             gh pr list --repo "$REPO" --state open --json headRefName,labels \
               --jq '[.[] | select((.headRefName | startswith("commit-chef/")) or ([.labels[].name] | index("commit-chef")))] | length'
           )"
-          echo "Open commit-chef PRs: $open_count"
-          if [ "$open_count" -gt 0 ]; then
+          echo "Open commit-chef PRs: $open_count (skip_if_pr_open=$SKIP_IF_PR_OPEN)"
+          if [ "$SKIP_IF_PR_OPEN" = "true" ] && [ "$open_count" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -230,22 +241,29 @@ jobs:
               exit 1
             fi
 
-            git checkout -b "$branch_name"
-            git add -- "$target_file"
-            git commit -m "$pr_title"
-            git push origin "HEAD:refs/heads/${branch_name}"
+            existing_pr_count="$(
+              gh pr list --repo "$REPO" --state open --head "$branch_name" --json number --jq 'length'
+            )"
+            if [ "$existing_pr_count" -gt 0 ]; then
+              echo "PR already open for branch '$branch_name'; skipping duplicate PR."
+            else
+              git checkout -b "$branch_name"
+              git add -- "$target_file"
+              git commit -m "$pr_title"
+              git push --force origin "HEAD:refs/heads/${branch_name}"
 
-            # Ensure label exists (non-fatal if already present).
-            gh label create commit-chef --repo "$REPO" --color "0e8a16" \
-              --description "Automated daily optimization by commit-chef" --force || true
+              # Ensure label exists (non-fatal if already present).
+              gh label create commit-chef --repo "$REPO" --color "0e8a16" \
+                --description "Automated daily optimization by commit-chef" --force || true
 
-            gh pr create \
-              --repo "$REPO" \
-              --base "$BASE_BRANCH" \
-              --head "$branch_name" \
-              --label commit-chef \
-              --title "$pr_title" \
-              --body-file .cc-body.md
+              gh pr create \
+                --repo "$REPO" \
+                --base "$BASE_BRANCH" \
+                --head "$branch_name" \
+                --label commit-chef \
+                --title "$pr_title" \
+                --body-file .cc-body.md
+            fi
           fi
 
           # 2. Always persist processed hashes (optimized, no_change, or failed) on optimizer-state.
