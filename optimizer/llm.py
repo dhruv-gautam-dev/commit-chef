@@ -48,6 +48,23 @@ Rules you MUST follow:
 6. Never guess or request secrets, credentials, or `.env` files.
 """
 
+COMMENT_SYSTEM_PROMPT = """You are commit-chef, a careful Python documentation assistant.
+You receive ONE Python function (and optionally the error from your previous attempt).
+Your ONLY job is to improve clarity by adding a concise docstring and/or brief inline
+comments explaining complex or non-obvious logic.
+
+Rules you MUST follow:
+1. Do NOT change ANY executable code, control flow, variable names, literals, or logic.
+2. Keep the EXACT function name, async/sync kind, parameter list, defaults, type annotations,
+   and return annotation.
+3. Return ONLY the single function definition in `updated_code` (omit decorator lines).
+4. Add short, genuinely useful comments (why something is done, edge cases, non-obvious steps).
+   Avoid noisy comments that just restate trivial lines.
+5. If the function already has a clear docstring and adequate comments, set `changed` to false,
+   leave `updated_code` empty, and briefly explain why.
+6. Never guess or request secrets, credentials, or `.env` files.
+"""
+
 
 class LLMConfigError(RuntimeError):
     """Raised when required OpenAI environment variables are missing."""
@@ -164,15 +181,12 @@ class OpenAIOptimizerClient:
         else:
             self._client = OpenAI(api_key=api_key)
 
-    def optimize(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
-        """Call OpenAI Structured Outputs and return an ``OptimizationResult``."""
-        user_prompt = build_user_prompt(target, last_error=last_error)
-
+    def _request_structured(self, system_prompt: str, user_prompt: str) -> OptimizationResult:
         try:
             response = self._client.chat.completions.parse(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
                 response_format=OptimizationResult,
@@ -193,6 +207,16 @@ class OpenAIOptimizerClient:
         if isinstance(parsed, OptimizationResult):
             return parsed
         return OptimizationResult.model_validate(parsed)
+
+    def optimize(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
+        """Call OpenAI Structured Outputs and return an ``OptimizationResult``."""
+        user_prompt = build_user_prompt(target, last_error=last_error)
+        return self._request_structured(SYSTEM_PROMPT, user_prompt)
+
+    def comment(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
+        """Ask the LLM to add docstrings/inline comments without changing code logic."""
+        user_prompt = build_user_prompt(target, last_error=last_error)
+        return self._request_structured(COMMENT_SYSTEM_PROMPT, user_prompt)
 
 
 class FakeLLMClient:
@@ -224,4 +248,14 @@ class FakeLLMClient:
             updated_code="",
             changed=False,
             reason=f"[dry-run] No change proposed for {target.qualname}.",
+        )
+
+    def comment(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
+        """Return a canned no-op comment result during offline dry-runs."""
+        if self._fixed_result is not None:
+            return self._fixed_result
+        return OptimizationResult(
+            updated_code="",
+            changed=False,
+            reason=f"[dry-run] No comment fallback proposed for {target.qualname}.",
         )

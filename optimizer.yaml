@@ -29,6 +29,9 @@ max_attempts: 3
 # Maximum unprocessed functions to try in ONE run before stopping (stops early once 1 is optimized).
 max_functions_per_run: 5
 
+# If no optimization PR was generated, add a docstring/inline comments to one complex function.
+enable_comment_fallback: true
+
 # Base branch targeted by Pull Requests (commit-chef never commits directly here).
 base_branch: main
 

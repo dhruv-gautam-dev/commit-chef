@@ -219,8 +219,8 @@ jobs:
           export GIT_CONFIG_KEY_2="user.email"
           export GIT_CONFIG_VALUE_2="commit-chef[bot]@users.noreply.github.com"
 
-          # 1. If optimized, create a feature branch, commit ONLY the target file, push, and open a PR.
-          if [ "$status" = "optimized" ]; then
+          # 1. If optimized or documented, create a branch, commit ONLY the target file, and open PR.
+          if [ "$status" = "optimized" ] || [ "$status" = "documented" ]; then
             target_file="$(cat .cc-file.txt)"
             branch_name="$(cat .cc-branch.txt)"
             pr_title="$(cat .cc-title.txt)"

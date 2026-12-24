@@ -31,8 +31,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-StateStatus = Literal["optimized", "no_change", "failed"]
-VALID_STATUSES: tuple[StateStatus, ...] = ("optimized", "no_change", "failed")
+StateStatus = Literal["optimized", "documented", "no_change", "failed"]
+VALID_STATUSES: tuple[StateStatus, ...] = ("optimized", "documented", "no_change", "failed")
 DEFAULT_STATE_BRANCH = "optimizer-state"
 DEFAULT_STATE_FILENAME = "state.json"
 

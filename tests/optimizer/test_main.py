@@ -320,3 +320,84 @@ def test_run_advances_after_failed_and_respects_max_functions_cap(tmp_path: Path
     # fn_one was restored after failure; fn_three was never tried because cap=2.
     assert src.read_text(encoding="utf-8") == original
 
+
+class _CommentFallbackLLM:
+    def __init__(
+        self,
+        opt_responses: list[OptimizationResult],
+        comment_response: OptimizationResult,
+    ) -> None:
+        self._opt = list(opt_responses)
+        self._comment = comment_response
+        self.commented_target: str | None = None
+
+    def optimize(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
+        return self._opt.pop(0)
+
+    def comment(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
+        self.commented_target = target.qualname
+        return self._comment
+
+
+def test_comment_fallback_runs_when_no_optimization_pr_generated(tmp_path: Path) -> None:
+    src = tmp_path / "src" / "complex_mod.py"
+    src.parent.mkdir(parents=True)
+    src.write_text(
+        "def short_fn(x: int) -> int:\n"
+        '    """Already documented."""\n'
+        "    y = x + 1\n"
+        "    return y\n"
+        "\n"
+        "def longer_fn(x: int) -> int:\n"
+        "    a = x + 1\n"
+        "    b = a * 2\n"
+        "    c = b - 3\n"
+        "    return c\n",
+        encoding="utf-8",
+    )
+    test = tmp_path / "tests" / "test_complex_mod.py"
+    test.parent.mkdir(parents=True)
+    test.write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    cfg = OptimizerConfig(
+        target_dirs=("src",),
+        test_dirs=("tests",),
+        min_lines=3,
+        max_functions_per_run=5,
+        enable_comment_fallback=True,
+    )
+    state = OptimizerState()
+    llm = _CommentFallbackLLM(
+        opt_responses=[
+            OptimizationResult(updated_code="", changed=False, reason="short ok"),
+            OptimizationResult(updated_code="", changed=False, reason="longer ok"),
+        ],
+        comment_response=OptimizationResult(
+            updated_code=(
+                "def longer_fn(x: int) -> int:\n"
+                '    """Transform ``x`` via linear scaling steps."""\n'
+                "    # Apply offset, scale, and shift\n"
+                "    a = x + 1\n"
+                "    b = a * 2\n"
+                "    c = b - 3\n"
+                "    return c\n"
+            ),
+            changed=True,
+            reason="Added docstring and clarifying inline comment.",
+        ),
+    )
+
+    with (
+        patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")),
+        patch("optimizer.main.validate_change", return_value=ValidationResult(True, "ok")),
+    ):
+        result = run_optimizer(tmp_path, cfg, llm, state=state)
+
+    assert llm.commented_target == "longer_fn"
+    assert result.status == "documented"
+    assert result.pr_title == "docs: add comments to longer_fn"
+    assert result.branch_name is not None
+    assert result.branch_name.startswith("commit-chef/docs-longer-fn-")
+    assert state.entries[result.code_hash].status == "documented"  # type: ignore[index]
+    assert '"""Transform ``x`` via linear scaling steps."""' in src.read_text(encoding="utf-8")
+

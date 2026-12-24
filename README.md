@@ -92,6 +92,7 @@ Edit `optimizer.yaml` to point at your repository's source and test folders:
 - `min_lines`: Minimum function length to consider (default: `4`).
 - `max_attempts`: Maximum LLM -> patch -> validate retries per function (default: `3`).
 - `max_functions_per_run`: Maximum unprocessed functions to try in one run before stopping (stops early as soon as 1 function is optimized; default: `5`).
+- `enable_comment_fallback`: If no optimization PR is generated, add a docstring/inline comments to one undocumented/complex function (verified AST-identical in logic; default: `true`).
 - `base_branch`: Target branch for PRs (default: `main`).
 - `state_branch`: Orphan branch holding `state.json` (default: `optimizer-state`).
 - `pr_label`: Label applied to PRs and checked during preflight (default: `commit-chef`).
@@ -162,6 +163,7 @@ exclude_globs:
 min_lines: 4
 max_attempts: 3
 max_functions_per_run: 5
+enable_comment_fallback: true
 base_branch: main
 state_branch: optimizer-state
 pr_label: commit-chef

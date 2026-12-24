@@ -131,3 +131,39 @@ def test_apply_patch_rejects_extra_top_level_code(tmp_path: Path) -> None:
             "import os\ndef ok(x: int) -> int:\n    return x + 1\n",
             cfg,
         )
+
+
+def test_apply_patch_comments_only_allows_docs_and_blocks_logic_change(tmp_path: Path) -> None:
+    original = (
+        "def compute(x: int) -> int:\n"
+        "    y = x + 1\n"
+        "    return y * 2\n"
+    )
+    src = _setup_file(tmp_path, "src/comment_me.py", original)
+    cfg = OptimizerConfig(target_dirs=("src",), test_dirs=("tests",), min_lines=3)
+    target = pick_next_target(tmp_path, cfg)
+    assert target is not None
+
+    # Rejects any change to executable logic.
+    with pytest.raises(PatchError, match="Comment-only patch modified executable code"):
+        apply_patch(
+            tmp_path,
+            target,
+            "def compute(x: int) -> int:\n    return (x + 1) * 2\n",
+            cfg,
+            comments_only=True,
+        )
+    assert src.read_text(encoding="utf-8") == original
+
+    # Accepts docstring + inline comment when executable AST is identical.
+    documented = (
+        "def compute(x: int) -> int:\n"
+        '    """Increment ``x`` and double the result."""\n'
+        "    # Shift by 1 before scaling\n"
+        "    y = x + 1\n"
+        "    return y * 2\n"
+    )
+    apply_patch(tmp_path, target, documented, cfg, comments_only=True)
+    result = src.read_text(encoding="utf-8")
+    assert '"""Increment ``x`` and double the result."""' in result
+    assert "# Shift by 1 before scaling" in result

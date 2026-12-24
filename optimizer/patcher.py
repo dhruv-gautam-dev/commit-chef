@@ -82,12 +82,30 @@ def _extract_original_node(
     )
 
 
+def _strip_docstring(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> ast.FunctionDef | ast.AsyncFunctionDef:
+    """Return a shallow copy of ``node`` with a leading docstring removed."""
+    import copy
+
+    clone = copy.deepcopy(node)
+    if (
+        clone.body
+        and isinstance(clone.body[0], ast.Expr)
+        and isinstance(clone.body[0].value, ast.Constant)
+        and isinstance(clone.body[0].value.value, str)
+    ):
+        clone.body = clone.body[1:] or [ast.Pass()]
+    return clone
+
+
 def _prepare_replacement_lines(
     updated_code: str,
     original_node: ast.FunctionDef | ast.AsyncFunctionDef,
     target: TargetFunction,
     newline: str,
     trailing_newline: bool,
+    comments_only: bool = False,
 ) -> list[str]:
     """Validate ``updated_code`` and format it to match indentation and line endings."""
     if not updated_code or not updated_code.strip():
@@ -124,6 +142,20 @@ def _prepare_replacement_lines(
             raise PatchError("Updated code modified the function's decorators")
         snippet_lines = snippet_lines[new_node.lineno - 1 :]
 
+    if comments_only:
+        old_stripped = ast.dump(_strip_docstring(original_node), include_attributes=False)
+        new_stripped = ast.dump(_strip_docstring(new_node), include_attributes=False)
+        if old_stripped != new_stripped:
+            raise PatchError(
+                "Comment-only patch modified executable code (only docstrings/comments allowed)"
+            )
+        old_body_norm = textwrap.dedent(
+            target.body_source.replace("\r\n", "\n").replace("\r", "\n")
+        ).strip()
+        new_body_norm = "\n".join(snippet_lines).strip()
+        if new_body_norm == old_body_norm:
+            raise PatchError("Comment-only patch made no changes to the function")
+
     reindented: list[str] = []
     last_idx = len(snippet_lines) - 1
     for idx, line in enumerate(snippet_lines):
@@ -139,6 +171,7 @@ def apply_patch(
     target: TargetFunction,
     updated_code: str,
     config: OptimizerConfig,
+    comments_only: bool = False,
 ) -> PatchBackup:
     """Safely replace ``target`` in place and return a backup for rollback.
 
@@ -183,6 +216,7 @@ def apply_patch(
         target=target,
         newline=newline,
         trailing_newline=trailing_newline,
+        comments_only=comments_only,
     )
 
     new_lines = [

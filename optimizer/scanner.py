@@ -74,6 +74,7 @@ class OptimizerConfig:
     min_lines: int = 4
     max_attempts: int = 3
     max_functions_per_run: int = 5
+    enable_comment_fallback: bool = True
     base_branch: str = "main"
     state_branch: str = DEFAULT_STATE_BRANCH
     pr_label: str = "commit-chef"
@@ -157,6 +158,14 @@ def _as_positive_int(value: Any, field_name: str, default: int) -> int:
     return value
 
 
+def _as_bool(value: Any, field_name: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ConfigError(f"{field_name!r} must be a boolean")
+    return value
+
+
 def load_config(config_path: Path) -> OptimizerConfig:
     """Load and validate ``optimizer.yaml`` into an ``OptimizerConfig``."""
     if not config_path.exists():
@@ -180,6 +189,9 @@ def load_config(config_path: Path) -> OptimizerConfig:
         max_attempts=_as_positive_int(raw.get("max_attempts"), "max_attempts", 3),
         max_functions_per_run=_as_positive_int(
             raw.get("max_functions_per_run"), "max_functions_per_run", 5
+        ),
+        enable_comment_fallback=_as_bool(
+            raw.get("enable_comment_fallback"), "enable_comment_fallback", True
         ),
         base_branch=str(raw.get("base_branch") or "main"),
         state_branch=str(raw.get("state_branch") or DEFAULT_STATE_BRANCH),

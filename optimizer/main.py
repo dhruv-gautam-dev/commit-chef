@@ -29,9 +29,11 @@ Architecture role:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
+import textwrap
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -47,7 +49,14 @@ from optimizer.state import (
 )
 from optimizer.validator import run_baseline, validate_change
 
-RunStatus = Literal["optimized", "no_change", "failed", "no_targets", "baseline_failed"]
+RunStatus = Literal[
+    "optimized",
+    "documented",
+    "no_change",
+    "failed",
+    "no_targets",
+    "baseline_failed",
+]
 
 
 @dataclass(frozen=True)
@@ -72,24 +81,39 @@ class RunResult:
         return json.dumps(asdict(self), indent=2) + "\n"
 
 
-def build_branch_name(target: TargetFunction) -> str:
+def build_branch_name(target: TargetFunction, prefix: str = "") -> str:
     """Create a safe, unique branch name that can never collide with ``main``."""
     slug = re.sub(r"[^a-z0-9]+", "-", target.qualname.lower()).strip("-") or "function"
     slug = slug[:40].rstrip("-")
-    branch = f"commit-chef/{slug}-{target.short_hash}"
+    branch = f"commit-chef/{prefix}{slug}-{target.short_hash}"
     if branch in {"main", "master"}:
         raise ValueError(f"Generated unsafe branch name: {branch}")
     return branch
 
 
-def build_pr_title(target: TargetFunction) -> str:
-    """Return a concise Pull Request title for an optimized function."""
+def build_pr_title(
+    target: TargetFunction,
+    kind: Literal["optimized", "documented"] = "optimized",
+) -> str:
+    """Return a concise Pull Request title for an optimized or documented function."""
+    if kind == "documented":
+        return f"docs: add comments to {target.qualname}"
     return f"perf: optimize {target.qualname}"
 
 
-def build_pr_body(target: TargetFunction, reason: str, attempts: int) -> str:
-    """Return the Markdown Pull Request description explaining the optimization."""
+def build_pr_body(
+    target: TargetFunction,
+    reason: str,
+    attempts: int,
+    kind: Literal["optimized", "documented"] = "optimized",
+) -> str:
+    """Return the Markdown Pull Request description explaining the change."""
     tests_list = ", ".join(f"`{t}`" for t in target.test_files)
+    extra_check = (
+        "- [x] Executable AST verified identical (docstrings/comments only)\n"
+        if kind == "documented"
+        else ""
+    )
     return (
         "## Summary\n\n"
         f"{reason.strip()}\n\n"
@@ -102,6 +126,7 @@ def build_pr_body(target: TargetFunction, reason: str, attempts: int) -> str:
         "## Safety checks\n\n"
         "- [x] Baseline `ruff` and `pytest` passed before editing\n"
         "- [x] Function name, signature, decorators, and indentation preserved via AST checks\n"
+        f"{extra_check}"
         "- [x] Patched file passed syntax, `ruff`, and `pytest` with a sanitized environment\n"
         "- [x] Only the target file was modified\n"
     )
@@ -226,6 +251,94 @@ def _optimize_single_target(
     )
 
 
+def _has_docstring(target: TargetFunction) -> bool:
+    """Return ``True`` if ``target`` already starts with a docstring literal."""
+    try:
+        snippet = textwrap.dedent(target.body_source.replace("\r\n", "\n")).strip("\n")
+        tree = ast.parse(snippet)
+        if not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        return ast.get_docstring(tree.body[0]) is not None
+    except SyntaxError:
+        return False
+
+
+def _select_comment_candidate(checked_objects: list[TargetFunction]) -> TargetFunction | None:
+    """Pick the best fallback target for documentation (undocumented, longest first)."""
+    if not checked_objects:
+        return None
+    ranked = sorted(
+        checked_objects,
+        key=lambda t: (int(_has_docstring(t)), -(t.end_line - t.start_line + 1), t.file_path),
+    )
+    return ranked[0]
+
+
+def _document_target(
+    repo_root: Path,
+    config: OptimizerConfig,
+    llm_client: OptimizerLLM,
+    target: TargetFunction,
+    attempts_limit: int,
+    dry_run: bool,
+) -> tuple[RunResult, StateEntry] | None:
+    """Try adding docstring/inline comments without changing executable behavior."""
+    comment_fn = getattr(llm_client, "comment", None)
+    if comment_fn is None:
+        return None
+
+    last_error: str | None = None
+    for attempt in range(1, attempts_limit + 1):
+        llm_res = comment_fn(target, last_error=last_error)
+        if not llm_res.changed:
+            return None
+
+        try:
+            backup = apply_patch(
+                repo_root, target, llm_res.updated_code, config, comments_only=True
+            )
+        except PatchError as exc:
+            last_error = f"Patch error: {exc}"
+            continue
+
+        validation = validate_change(repo_root, repo_root / target.file_path, config)
+        if not validation.ok:
+            restore_file(backup)
+            last_error = f"{validation.stage} failed:\n{validation.error}"
+            continue
+
+        branch_name = build_branch_name(target, prefix="docs-")
+        if dry_run:
+            restore_file(backup)
+
+        entry = StateEntry(
+            code_hash=target.code_hash,
+            file_path=target.file_path,
+            qualname=target.qualname,
+            status="documented",
+            reason=llm_res.reason,
+            attempts=attempt,
+            branch=None if dry_run else branch_name,
+        )
+        return (
+            RunResult(
+                status="documented",
+                dry_run=dry_run,
+                file_path=target.file_path,
+                qualname=target.qualname,
+                code_hash=target.code_hash,
+                reason=llm_res.reason,
+                attempts=attempt,
+                branch_name=branch_name,
+                pr_title=build_pr_title(target, kind="documented"),
+                pr_body=build_pr_body(target, llm_res.reason, attempt, kind="documented"),
+                state_entry=entry.to_dict(),
+            ),
+            entry,
+        )
+    return None
+
+
 def run_optimizer(
     repo_root: Path,
     config: OptimizerConfig,
@@ -287,6 +400,7 @@ def run_optimizer(
 
     # Step 3-6: Try up to functions_limit targets until ONE succeeds.
     checked_summaries: list[dict[str, object]] = []
+    checked_objects: list[TargetFunction] = []
     last_result: RunResult | None = None
     target: TargetFunction | None = first_target
 
@@ -294,6 +408,7 @@ def run_optimizer(
         if target is None:
             break
 
+        checked_objects.append(target)
         step_result, entry = _optimize_single_target(
             repo_root=repo_root,
             config=config,
@@ -339,6 +454,48 @@ def run_optimizer(
             config=config,
             processed_hashes=current_state.processed_hashes(),
         )
+
+    # Step 7 (fallback): If no optimization PR was generated, try adding docs/comments to one
+    # complex function checked in this run (verified AST-identical in executable behavior).
+    if config.enable_comment_fallback:
+        comment_target = _select_comment_candidate(checked_objects)
+        if comment_target is not None:
+            doc_outcome = _document_target(
+                repo_root=repo_root,
+                config=config,
+                llm_client=llm_client,
+                target=comment_target,
+                attempts_limit=attempts_limit,
+                dry_run=dry_run,
+            )
+            if doc_outcome is not None:
+                doc_result, doc_entry = doc_outcome
+                current_state.record(doc_entry)
+                checked_summaries.append(
+                    {
+                        "file_path": comment_target.file_path,
+                        "qualname": comment_target.qualname,
+                        "status": doc_result.status,
+                        "attempts": doc_result.attempts,
+                        "reason": doc_result.reason,
+                    }
+                )
+                final_doc = RunResult(
+                    status=doc_result.status,
+                    dry_run=doc_result.dry_run,
+                    file_path=doc_result.file_path,
+                    qualname=doc_result.qualname,
+                    code_hash=doc_result.code_hash,
+                    reason=doc_result.reason,
+                    attempts=doc_result.attempts,
+                    branch_name=doc_result.branch_name,
+                    pr_title=doc_result.pr_title,
+                    pr_body=doc_result.pr_body,
+                    state_entry=doc_result.state_entry,
+                    checked_targets=tuple(checked_summaries),
+                )
+                _export_outputs(final_doc, current_state, result_file, state_file, dry_run)
+                return final_doc
 
     assert last_result is not None
     _export_outputs(last_result, current_state, result_file, state_file, dry_run)
