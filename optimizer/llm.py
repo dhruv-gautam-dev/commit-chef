@@ -28,7 +28,7 @@ from __future__ import annotations
 import os
 from typing import Any, Protocol
 
-from openai import OpenAI
+from openai import APIStatusError, OpenAI
 from pydantic import BaseModel, Field
 
 from optimizer.scanner import TargetFunction
@@ -168,15 +168,21 @@ class OpenAIOptimizerClient:
         """Call OpenAI Structured Outputs and return an ``OptimizationResult``."""
         user_prompt = build_user_prompt(target, last_error=last_error)
 
-        response = self._client.chat.completions.parse(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format=OptimizationResult,
-            temperature=0.2,
-        )
+        try:
+            response = self._client.chat.completions.parse(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format=OptimizationResult,
+                temperature=0.2,
+            )
+        except APIStatusError as exc:
+            detail = exc.body if exc.body is not None else exc.response.text
+            raise LLMResponseError(
+                f"LLM API request failed (status {exc.status_code}, model={self.model}): {detail}"
+            ) from exc
 
         message = response.choices[0].message
         if getattr(message, "refusal", None):
