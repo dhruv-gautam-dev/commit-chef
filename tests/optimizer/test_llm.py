@@ -9,7 +9,7 @@ Purpose:
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -20,6 +20,7 @@ from optimizer.llm import (
     OpenAIOptimizerClient,
     OptimizationResult,
     build_user_prompt,
+    get_openai_base_url,
     get_openai_env,
 )
 from optimizer.scanner import TargetFunction
@@ -100,6 +101,42 @@ def test_openai_client_raises_on_refusal() -> None:
     client = OpenAIOptimizerClient(api_key="sk-test", model="gpt-4o-mini", client=mock_client)
     with pytest.raises(LLMResponseError, match="refused"):
         client.optimize(_sample_target())
+
+
+def test_get_openai_base_url_optional(monkeypatch) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    assert get_openai_base_url() is None
+
+    monkeypatch.setenv(
+        "OPENAI_BASE_URL",
+        "  https://generativelanguage.googleapis.com/v1beta/openai/  ",
+    )
+    assert get_openai_base_url() == "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+
+def test_openai_client_passes_base_url_when_set(monkeypatch) -> None:
+    gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    monkeypatch.setenv("OPENAI_API_KEY", "gem-test")
+    monkeypatch.setenv("OPENAI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("OPENAI_BASE_URL", gemini_url)
+
+    with patch("optimizer.llm.OpenAI") as mock_openai:
+        client = OpenAIOptimizerClient()
+
+    assert client.base_url == gemini_url
+    mock_openai.assert_called_once_with(api_key="gem-test", base_url=gemini_url)
+
+
+def test_openai_client_omits_base_url_when_unset(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    with patch("optimizer.llm.OpenAI") as mock_openai:
+        client = OpenAIOptimizerClient()
+
+    assert client.base_url is None
+    mock_openai.assert_called_once_with(api_key="sk-test")
 
 
 def test_fake_llm_client_dry_run_behavior() -> None:

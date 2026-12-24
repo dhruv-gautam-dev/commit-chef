@@ -57,9 +57,21 @@ python -m pytest
 python -m optimizer.main --dry-run
 ```
 
-## Running Against OpenAI Locally
+## Running Against Gemini or OpenAI Locally
 
 Set environment variables in your current shell (do **not** commit a `.env` file; `commit-chef` never reads or sends `.env` files to the LLM):
+
+**Option A — Google Gemini (free-tier key from [Google AI Studio](https://aistudio.google.com/apikey)):**
+
+```powershell
+$env:OPENAI_API_KEY = "your-gemini-api-key-here"
+$env:OPENAI_MODEL = "gemini-2.5-flash"
+$env:OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+python -m optimizer.main --result-file .commit-chef-result.json --state-file .commit-chef-state.json
+```
+
+**Option B — OpenAI (leave `OPENAI_BASE_URL` unset):**
 
 ```powershell
 $env:OPENAI_API_KEY = "sk-your-key-here"
@@ -91,8 +103,9 @@ Go to **Settings -> Secrets and variables -> Actions -> New repository secret** 
 
 | Secret Name | Value |
 | --- | --- |
-| `OPENAI_API_KEY` | Your OpenAI API key |
-| `OPENAI_MODEL` | Model supporting Structured Outputs (e.g. `gpt-4o-mini` or `gpt-4.1-mini`) |
+| `OPENAI_API_KEY` | Your Gemini API key (Google AI Studio) or OpenAI API key |
+| `OPENAI_MODEL` | e.g. `gemini-2.5-flash` (for Gemini) or `gpt-4o-mini` (for OpenAI) |
+| `OPENAI_BASE_URL` | Optional. For Gemini set `https://generativelanguage.googleapis.com/v1beta/openai/`; leave unset for OpenAI |
 
 ### 2. Repository Permissions
 

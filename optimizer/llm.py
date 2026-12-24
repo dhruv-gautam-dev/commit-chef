@@ -7,9 +7,11 @@ Purpose:
 How it works:
     - Defines ``OptimizationResult`` (Pydantic model) with ``updated_code``,
       ``changed`` (bool), and ``reason``.
-    - ``OpenAIOptimizerClient`` reads ``OPENAI_API_KEY`` and ``OPENAI_MODEL``
-      solely from environment variables (never hardcoding keys and never
-      reading or sending ``.env`` files or unrelated repo files).
+    - ``OpenAIOptimizerClient`` reads ``OPENAI_API_KEY``, ``OPENAI_MODEL``, and
+      optional ``OPENAI_BASE_URL`` solely from environment variables (never
+      hardcoding keys and never reading or sending ``.env`` files). Setting
+      ``OPENAI_BASE_URL`` lets you use OpenAI-compatible providers like Google
+      Gemini without changing code.
     - Sends only the target function source, its path/name, and the previous
       validation error (if retrying).
     - ``FakeLLMClient`` provides a deterministic offline response for
@@ -126,13 +128,20 @@ def get_openai_env() -> tuple[str, str]:
     return api_key, model
 
 
+def get_openai_base_url() -> str | None:
+    """Read optional ``OPENAI_BASE_URL`` for OpenAI-compatible APIs (e.g. Gemini)."""
+    raw = os.environ.get("OPENAI_BASE_URL", "").strip()
+    return raw or None
+
+
 class OpenAIOptimizerClient:
-    """OpenAI API client using Structured Outputs (``OptimizationResult``)."""
+    """OpenAI-compatible client using Structured Outputs (``OptimizationResult``)."""
 
     def __init__(
         self,
         api_key: str | None = None,
         model: str | None = None,
+        base_url: str | None = None,
         client: Any | None = None,
     ) -> None:
         if api_key is None or model is None:
@@ -145,8 +154,15 @@ class OpenAIOptimizerClient:
         if not model.strip():
             raise LLMConfigError("OPENAI_MODEL must not be empty")
 
+        resolved_base_url = base_url if base_url is not None else get_openai_base_url()
         self.model = model
-        self._client = client if client is not None else OpenAI(api_key=api_key)
+        self.base_url = resolved_base_url
+        if client is not None:
+            self._client = client
+        elif resolved_base_url:
+            self._client = OpenAI(api_key=api_key, base_url=resolved_base_url)
+        else:
+            self._client = OpenAI(api_key=api_key)
 
     def optimize(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
         """Call OpenAI Structured Outputs and return an ``OptimizationResult``."""
