@@ -1,21 +1,22 @@
 # ---------------------------------------------------------------------------
-# .github/workflows/optimize.yml — Daily scheduled workflow for commit-chef.
+# .github/workflows/optimize.yml — Reusable daily workflow for commit-chef.
 #
 # Purpose:
-#   Runs commit-chef once every day at 9:00 AM IST (03:30 UTC), or manually via
-#   workflow_dispatch, to optimize ONE tested function and open a Pull Request.
+#   Runs commit-chef once every day at 9:00 AM IST (03:30 UTC), manually via
+#   workflow_dispatch, OR from ANY other Python repository (e.g. hireme-ai) via
+#   GitHub Actions `workflow_call`.
 #
-# Security & token-isolation design:
-#   1. `persist-credentials: false` on checkout so no token sits in .git/config.
-#   2. Preflight step checks whether an optimizer PR is already open and fetches
-#      `origin/optimizer-state` (read-only) before the LLM runs.
-#   3. The `Run commit-chef` step receives ONLY OPENAI_API_KEY and OPENAI_MODEL
-#      — NO GitHub token! Inside Python, validator.py strips OPENAI_* before
-#      spawning ruff or pytest.
-#   4. The `Publish` step is the ONLY step with write access to push branches,
-#      update `optimizer-state`, and open a Pull Request via `gh`.
-#   5. PR titles and bodies are passed via files/env vars, never interpolated
-#      into shell commands, preventing shell injection from LLM output.
+# How multi-repo mode works:
+#   1. Checks out the TARGET repository (this repo on schedule/dispatch, or the
+#      caller repo like hireme-ai on workflow_call) with persist-credentials: false.
+#   2. Checks out commit-chef into `.commit-chef-tool`, installs it into Python
+#      site-packages, and immediately deletes `.commit-chef-tool` so the target
+#      repo's working tree, ruff checks, and pytest runs stay completely clean.
+#   3. Installs the target repo's own dependencies (plus ruff & pytest).
+#   4. Runs commit-chef with NO GitHub token in env (and strips OPENAI_* inside
+#      validator.py before spawning ruff or pytest).
+#   5. Only the final Publish step gets write credentials to open a PR and
+#      update the target repo's `optimizer-state` branch.
 # ---------------------------------------------------------------------------
 
 name: commit-chef
@@ -31,9 +32,46 @@ on:
         required: false
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      dry_run:
+        description: "Run with a fake offline LLM response without pushing or opening a PR"
+        required: false
+        type: boolean
+        default: false
+      base_branch:
+        description: "Target repository base branch (default: main)"
+        required: false
+        type: string
+        default: "main"
+      config_path:
+        description: "Path to optimizer.yaml inside the target repository"
+        required: false
+        type: string
+        default: "optimizer.yaml"
+      python_version:
+        description: "Python version to set up for the target repository"
+        required: false
+        type: string
+        default: "3.12"
+      install_command:
+        description: "Optional custom command to install target repository dependencies"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      OPENAI_API_KEY:
+        required: true
+      OPENAI_MODEL:
+        required: true
+      OPENAI_BASE_URL:
+        required: false
+      COMMIT_CHEF_TOKEN:
+        description: "Optional PAT only needed if the commit-chef repository itself is private"
+        required: false
 
 concurrency:
-  group: commit-chef
+  group: commit-chef-${{ github.repository }}
   cancel-in-progress: false
 
 permissions:
@@ -46,10 +84,10 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - name: Checkout repository (no persisted credentials)
+      - name: Checkout target repository (no persisted credentials)
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ inputs.base_branch || 'main' }}
           persist-credentials: false
 
       - name: Preflight (skip if optimizer PR already open & fetch state branch)
@@ -75,18 +113,47 @@ jobs:
           git -c "http.https://github.com/.extraheader=${auth_header}" \
             fetch --no-tags origin "+refs/heads/optimizer-state:refs/remotes/origin/optimizer-state" || true
 
+      - name: Checkout commit-chef tool temporarily
+        if: steps.preflight.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository || github.repository }}
+          ref: ${{ job.workflow_sha || github.sha }}
+          token: ${{ secrets.COMMIT_CHEF_TOKEN || github.token }}
+          path: .commit-chef-tool
+          persist-credentials: false
+
       - name: Set up Python
         if: steps.preflight.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ inputs.python_version || '3.12' }}
           cache: pip
 
-      - name: Install project and dev tools (ruff, pytest)
+      - name: Install commit-chef and target repository dependencies
         if: steps.preflight.outputs.skip != 'true'
+        env:
+          INSTALL_COMMAND: ${{ inputs.install_command || '' }}
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+
+          # Install commit-chef non-editably into site-packages, then remove its checkout
+          # so the target repo's working tree, ruff checks, and pytest runs stay isolated.
+          python -m pip install ".commit-chef-tool[dev]"
+          rm -rf .commit-chef-tool
+
+          # Install target repository dependencies (custom command overrides auto-detect).
+          if [ -n "$INSTALL_COMMAND" ]; then
+            eval "$INSTALL_COMMAND"
+          elif [ -f pyproject.toml ]; then
+            python -m pip install -e ".[dev]" || python -m pip install -e .
+          elif [ -f requirements.txt ]; then
+            python -m pip install -r requirements.txt
+            if [ -f requirements-dev.txt ]; then
+              python -m pip install -r requirements-dev.txt
+            fi
+          fi
 
       - name: Run commit-chef (NO GitHub token in environment)
         if: steps.preflight.outputs.skip != 'true'
@@ -95,11 +162,13 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
           OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          CONFIG_PATH: ${{ inputs.config_path || 'optimizer.yaml' }}
         run: |
           set -euo pipefail
           args=(
-            --config optimizer.yaml
+            --repo-root .
+            --config "$CONFIG_PATH"
             --result-file .commit-chef-result.json
             --state-file .commit-chef-state.json
           )
@@ -113,6 +182,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ inputs.base_branch || 'main' }}
         run: |
           set -euo pipefail
           if [ ! -f .commit-chef-result.json ]; then
@@ -155,7 +225,7 @@ jobs:
             branch_name="$(cat .cc-branch.txt)"
             pr_title="$(cat .cc-title.txt)"
 
-            if [ "$branch_name" = "main" ] || [ "$branch_name" = "master" ] || [ -z "$branch_name" ]; then
+            if [ "$branch_name" = "main" ] || [ "$branch_name" = "master" ] || [ "$branch_name" = "$BASE_BRANCH" ] || [ -z "$branch_name" ]; then
               echo "Refusing to publish to unsafe branch name: '$branch_name'"
               exit 1
             fi
@@ -171,7 +241,7 @@ jobs:
 
             gh pr create \
               --repo "$REPO" \
-              --base main \
+              --base "$BASE_BRANCH" \
               --head "$branch_name" \
               --label commit-chef \
               --title "$pr_title" \

@@ -33,8 +33,8 @@ dev = [
 commit-chef = "optimizer.main:main"
 
 [tool.setuptools.packages.find]
-include = ["optimizer*", "sample_app*"]
-where = [".", "src"]
+include = ["optimizer*"]
+where = ["."]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

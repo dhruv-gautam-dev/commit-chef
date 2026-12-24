@@ -132,7 +132,65 @@ permissions:
 - **Automatic:** Runs daily at `30 3 * * *` (**9:00 AM IST / 03:30 UTC**).
 - **Manual:** Go to **Actions -> commit-chef -> Run workflow**. Toggle `dry_run` on to verify the workflow end to end without pushing or opening a PR.
 
-### 4. Safety Rules Enforced
+### 4. Use `commit-chef` on Any Other Repo (e.g. `hireme-ai`)
+
+`commit-chef` works as a **centralized reusable GitHub Actions workflow (`workflow_call`)**. You do **not** need to copy `optimizer/` into your other repositories.
+
+In any target Python repo (for example `hireme-ai`), add just **two files**:
+
+1. **`optimizer.yaml`** (pointing at that repo's code & test folders):
+
+   ```yaml
+   target_dirs:
+     - app          # replace with hireme-ai's source folder(s)
+   test_dirs:
+     - tests        # replace with hireme-ai's test folder(s)
+   min_lines: 4
+   max_attempts: 3
+   base_branch: main
+   state_branch: optimizer-state
+   pr_label: commit-chef
+   ```
+
+2. **`.github/workflows/commit-chef.yml`**:
+
+   ```yaml
+   name: commit-chef
+
+   on:
+     schedule:
+       - cron: "30 3 * * *" # 9:00 AM IST daily
+     workflow_dispatch:
+       inputs:
+         dry_run:
+           type: boolean
+           default: false
+
+   permissions:
+     contents: write
+     pull-requests: write
+
+   jobs:
+     optimize:
+       uses: <YOUR_GITHUB_USERNAME>/commit-chef/.github/workflows/optimize.yml@main
+       with:
+         dry_run: ${{ inputs.dry_run || false }}
+         base_branch: main          # optional (default: main)
+         python_version: "3.12"     # optional (default: 3.12)
+         # install_command: "pip install -r backend/requirements.txt"  # optional
+       secrets:
+         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+         OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+         OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+         # COMMIT_CHEF_TOKEN: ${{ secrets.COMMIT_CHEF_TOKEN }} # only if commit-chef repo is private
+   ```
+
+3. In **`hireme-ai`'s GitHub settings**:
+   - Add the 3 secrets (`OPENAI_API_KEY`, `OPENAI_MODEL`, and optional `OPENAI_BASE_URL`).
+   - Enable **Read and write permissions** + **Allow GitHub Actions to create and approve pull requests** under **Settings -> Actions -> General**.
+   - Make `commit-chef` **public**, *or* if keeping it **private**, enable reusable workflow access for your other repos and pass a read-only `COMMIT_CHEF_TOKEN` secret.
+
+### 5. Safety Rules Enforced
 
 - Never commits directly to `main`.
 - Never edits `tests/`, `optimizer/`, `.github/`, config files, or `.env*` files.
