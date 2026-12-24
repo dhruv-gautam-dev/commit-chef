@@ -239,6 +239,91 @@ jobs:
 - Restores the target file byte-for-byte after every failed attempt.
 - Saves `optimized`, `no_change`, and `failed` hashes on `optimizer-state`.
 
+## Rulebook: Project Structure & Rules for Target Repos
+
+Follow this rulebook for **any** Python repository you connect to `commit-chef` so it runs cleanly on the first try.
+
+### 1. Required Root Folder Layout
+
+```text
+<your-repo>/
+├── optimizer.yaml                     # Required at repo root (target_dirs, test_dirs, etc.)
+├── .github/
+│   └── workflows/
+│       └── commit-chef.yml            # Required at .github/workflows/ (GitHub Actions rule)
+├── pyproject.toml                     # Or requirements.txt (or pass install_command)
+├── src/                               # Your Python source folder(s) listed in target_dirs
+│   └── app/
+│       └── billing.py
+├── tests/                             # Your test folder(s) listed in test_dirs
+│   └── test_billing.py                # Must match test_<module>.py or <module>_test.py
+└── .gitignore                         # Must ignore .env, .venv/, __pycache__/, caches
+```
+
+### 2. File & Test Naming Rules
+
+- **Matching test filename is mandatory:** To make `<module>.py` eligible for optimization, a matching **`test_<module>.py`** or **`<module>_test.py`** file must exist inside `test_dirs`.
+- **Keep tests offline & fast:** Tests should mock external APIs, databases, and network calls. Because `commit-chef` strips all API keys and GitHub tokens when running `pytest`, any test that expects a real secret or live internet call will fail.
+- **Avoid side effects at import time:** If a module initializes API clients or reads files when imported (e.g. `client = Groq(...)` at top level), tests must mock them before import — or better, initialize clients lazily inside functions.
+- **Do not copy `optimizer/` into target repos:** Keep `optimizer/` only in `commit-chef` and call the reusable workflow via `workflow_call`.
+
+### 3. Function Eligibility Rules
+
+`commit-chef` picks **one** function per run. A function is eligible only if **all** of these are true:
+
+- Lives inside a `.py` file under `target_dirs` (and does not match `exclude_globs`).
+- Its file has a matching test file under `test_dirs`.
+- Has valid Python syntax.
+- Is at least `min_lines` long (default: `4` lines, including the `def` line).
+- Is a **top-level function** or a **class method** (nested inner functions and class `__init__` methods are skipped).
+- Its normalized SHA-256 code hash is **not** already recorded on the `optimizer-state` branch (`optimized`, `no_change`, or `failed`).
+
+### 4. Baseline Quality Rules
+
+- **Python version:** Must be **Python 3.11+**. Set `python_version` in `.github/workflows/commit-chef.yml` to match the repo's `.python-version`.
+- **Dependencies:** Root `pyproject.toml` or `requirements.txt` are auto-installed in CI. If dependencies live in a subfolder or need a special tool (e.g. `backend/requirements.txt`), set `install_command` in `.github/workflows/commit-chef.yml`.
+- **Clean baseline required:** Both **`ruff check .`** and **`pytest`** must pass cleanly on `main` *before* `commit-chef` runs. If either fails, `commit-chef` stops immediately without touching any code.
+- **Zero syntax or undefined-name errors:** Fix lint issues (`F821`, `F401`, `I001`, etc.) before enabling scheduled runs.
+
+### 5. Protected Paths (Never Edited)
+
+`commit-chef` strictly blocks scanning and editing of these paths — even if someone adds them to `optimizer.yaml`:
+
+- `tests/`
+- `optimizer/`
+- `.github/`
+- `.git/`, `.venv/`, `venv/`
+- `optimizer.yaml`, `optimizer.yml`, `pyproject.toml`, `setup.cfg`, `setup.py`
+- Any `.env` or `.env.*` file anywhere in the repo
+
+### 6. Code Preservation Rules
+
+Every AI edit must pass automated AST checks before validation:
+
+- Function **name** and **sync/async** kind stay identical.
+- Function **parameters, defaults, `*args`/`**kwargs`, type annotations, and return annotation** stay identical.
+- Original **decorators**, **indentation**, **line endings** (`CRLF`/`LF`), **comments**, and surrounding code stay untouched.
+- No extra top-level code or new external dependencies may be added.
+- Returning **"no change needed"** is valid and recorded on `optimizer-state` so the function is not retried until its code changes.
+
+### 7. Security & GitHub Rules
+
+- **Never commit `.env` files or API keys** to the repository. Store keys only in GitHub Secrets (`OPENAI_API_KEY`, `OPENAI_MODEL`, and optional `OPENAI_BASE_URL`).
+- **One open PR at a time:** Merge or close the open `commit-chef` PR before expecting the next daily run (it automatically skips if an open PR has label `commit-chef` or branch prefix `commit-chef/`).
+- **Never commit directly to `main`:** `commit-chef` always pushes to `commit-chef/<function>-<short-hash>` and opens a PR for human review.
+- **Leave `optimizer-state` unprotected:** Do not add branch protection rules to `optimizer-state` so the workflow can update `state.json`.
+- **Actions permissions:** Every target repo must enable **Read and write permissions** and **Allow GitHub Actions to create and approve pull requests**.
+
+### 8. Quick "Is My Repo Ready?" Checklist
+
+- [ ] `optimizer.yaml` exists at repo root with correct `target_dirs`, `test_dirs`, and `base_branch`.
+- [ ] `.github/workflows/commit-chef.yml` exists with matching `python_version` (3.11+).
+- [ ] At least one module in `target_dirs` has a matching `test_<module>.py` in `test_dirs`.
+- [ ] `ruff check .` passes with `All checks passed!`.
+- [ ] `pytest` passes without needing real API keys or network access.
+- [ ] GitHub Secrets and Actions PR permissions are configured.
+- [ ] First manual run with `dry_run: true` turned green ✅.
+
 ## Recommended Branch Protection
 
 On GitHub (**Settings -> Branches -> Add rule** for `main`):
