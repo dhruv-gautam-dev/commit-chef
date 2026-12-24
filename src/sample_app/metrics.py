@@ -15,12 +15,7 @@ from __future__ import annotations
 
 def sum_even_squares(numbers: list[int]) -> int:
     """Return the sum of squares of all even integers in ``numbers``."""
-    total = 0
-    for value in numbers:
-        if value % 2 == 0:
-            squared = value * value
-            total = total + squared
-    return total
+    return sum(v * v for v in numbers if v % 2 == 0)
 
 
 def summarize_scores(scores: list[float]) -> dict[str, float]:
