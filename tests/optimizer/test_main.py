@@ -220,3 +220,103 @@ def test_dry_run_restores_file_even_on_success(tmp_path: Path) -> None:
     assert result.dry_run is True
     assert src.read_text(encoding="utf-8") == original
     assert not state_file.exists()
+
+
+def _setup_multi_func_repo(tmp_path: Path) -> Path:
+    src = tmp_path / "src" / "math_ops.py"
+    src.parent.mkdir(parents=True)
+    src.write_text(
+        "def fn_one(x: int) -> int:\n"
+        "    a = x + 1\n"
+        "    return a\n"
+        "\n"
+        "def fn_two(x: int) -> int:\n"
+        "    b = x * 2\n"
+        "    return b\n"
+        "\n"
+        "def fn_three(x: int) -> int:\n"
+        "    c = x - 1\n"
+        "    return c\n",
+        encoding="utf-8",
+    )
+    test = tmp_path / "tests" / "test_math_ops.py"
+    test.parent.mkdir(parents=True)
+    test.write_text("def test_ok(): pass\n", encoding="utf-8")
+    return src
+
+
+def test_run_advances_after_no_change_and_stops_after_first_optimization(tmp_path: Path) -> None:
+    _setup_multi_func_repo(tmp_path)
+    cfg = OptimizerConfig(
+        target_dirs=("src",),
+        test_dirs=("tests",),
+        min_lines=3,
+        max_functions_per_run=5,
+    )
+    state = OptimizerState()
+    state_file = tmp_path / "state.json"
+    llm = _ScriptedLLM(
+        [
+            OptimizationResult(updated_code="", changed=False, reason="fn_one already clean."),
+            OptimizationResult(
+                updated_code="def fn_two(x: int) -> int:\n    return x * 2\n",
+                changed=True,
+                reason="Simplified fn_two.",
+            ),
+        ]
+    )
+
+    with (
+        patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")),
+        patch("optimizer.main.validate_change", return_value=ValidationResult(True, "ok")),
+    ):
+        result = run_optimizer(tmp_path, cfg, llm, state=state, state_file=state_file)
+
+    assert result.status == "optimized"
+    assert result.qualname == "fn_two"
+    assert len(result.checked_targets) == 2
+    assert [c["qualname"] for c in result.checked_targets] == ["fn_one", "fn_two"]
+    # Both no_change (fn_one) and optimized (fn_two) are persisted; fn_three is untouched.
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    statuses = {entry["qualname"]: entry["status"] for entry in saved["entries"].values()}
+    assert statuses == {"fn_one": "no_change", "fn_two": "optimized"}
+
+
+def test_run_advances_after_failed_and_respects_max_functions_cap(tmp_path: Path) -> None:
+    src = _setup_multi_func_repo(tmp_path)
+    original = src.read_text(encoding="utf-8")
+    cfg = OptimizerConfig(
+        target_dirs=("src",),
+        test_dirs=("tests",),
+        min_lines=3,
+        max_attempts=1,
+        max_functions_per_run=2,
+    )
+    state = OptimizerState()
+    llm = _ScriptedLLM(
+        [
+            OptimizationResult(
+                updated_code="def fn_one(x: int) -> int:\n    return x + 99\n",
+                changed=True,
+                reason="Breaks test.",
+            ),
+            OptimizationResult(updated_code="", changed=False, reason="fn_two clean."),
+        ]
+    )
+
+    with (
+        patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")),
+        patch(
+            "optimizer.main.validate_change",
+            return_value=ValidationResult(False, "pytest", "AssertionError"),
+        ),
+    ):
+        result = run_optimizer(tmp_path, cfg, llm, state=state)
+
+    assert result.status == "no_change"
+    assert len(result.checked_targets) == 2
+    statuses = {entry.qualname: entry.status for entry in state.entries.values()}
+    assert statuses == {"fn_one": "failed", "fn_two": "no_change"}
+    # fn_one was restored after failure; fn_three was never tried because cap=2.
+    assert src.read_text(encoding="utf-8") == original
+

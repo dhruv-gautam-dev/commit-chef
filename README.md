@@ -90,7 +90,8 @@ Edit `optimizer.yaml` to point at your repository's source and test folders:
 - `test_dirs`: Folders searched for matching tests (`test_<module>.py` or `<module>_test.py`).
 - `exclude_globs`: Extra globs to ignore (protected paths like `tests/`, `optimizer/`, `.github/`, `optimizer.yaml`, `pyproject.toml`, and `.env*` are always blocked in code).
 - `min_lines`: Minimum function length to consider (default: `4`).
-- `max_attempts`: Maximum LLM -> patch -> validate retries (default: `3`).
+- `max_attempts`: Maximum LLM -> patch -> validate retries per function (default: `3`).
+- `max_functions_per_run`: Maximum unprocessed functions to try in one run before stopping (stops early as soon as 1 function is optimized; default: `5`).
 - `base_branch`: Target branch for PRs (default: `main`).
 - `state_branch`: Orphan branch holding `state.json` (default: `optimizer-state`).
 - `pr_label`: Label applied to PRs and checked during preflight (default: `commit-chef`).
@@ -160,6 +161,7 @@ exclude_globs:
 
 min_lines: 4
 max_attempts: 3
+max_functions_per_run: 5
 base_branch: main
 state_branch: optimizer-state
 pr_label: commit-chef

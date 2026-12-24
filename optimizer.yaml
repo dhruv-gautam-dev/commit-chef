@@ -23,8 +23,11 @@ exclude_globs:
 # Skip tiny functions shorter than this many lines (including def line).
 min_lines: 4
 
-# Maximum LLM -> patch -> validate attempts before recording a `failed` result.
+# Maximum LLM -> patch -> validate attempts per function before recording `failed`.
 max_attempts: 3
+
+# Maximum unprocessed functions to try in ONE run before stopping (stops early once 1 is optimized).
+max_functions_per_run: 5
 
 # Base branch targeted by Pull Requests (commit-chef never commits directly here).
 base_branch: main

@@ -73,6 +73,7 @@ class OptimizerConfig:
     exclude_globs: tuple[str, ...] = ("**/__init__.py",)
     min_lines: int = 4
     max_attempts: int = 3
+    max_functions_per_run: int = 5
     base_branch: str = "main"
     state_branch: str = DEFAULT_STATE_BRANCH
     pr_label: str = "commit-chef"
@@ -177,6 +178,9 @@ def load_config(config_path: Path) -> OptimizerConfig:
         exclude_globs=_as_str_tuple(raw.get("exclude_globs"), "exclude_globs", ("**/__init__.py",)),
         min_lines=_as_positive_int(raw.get("min_lines"), "min_lines", 4),
         max_attempts=_as_positive_int(raw.get("max_attempts"), "max_attempts", 3),
+        max_functions_per_run=_as_positive_int(
+            raw.get("max_functions_per_run"), "max_functions_per_run", 5
+        ),
         base_branch=str(raw.get("base_branch") or "main"),
         state_branch=str(raw.get("state_branch") or DEFAULT_STATE_BRANCH),
         pr_label=str(raw.get("pr_label") or "commit-chef"),

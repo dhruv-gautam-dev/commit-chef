@@ -65,6 +65,7 @@ class RunResult:
     pr_title: str | None = None
     pr_body: str | None = None
     state_entry: dict[str, object] | None = None
+    checked_targets: tuple[dict[str, object], ...] = ()
 
     def to_json(self) -> str:
         """Serialize this result to formatted UTF-8 JSON."""
@@ -120,54 +121,15 @@ def _export_outputs(
         write_state_file(state, state_file)
 
 
-def run_optimizer(
+def _optimize_single_target(
     repo_root: Path,
     config: OptimizerConfig,
     llm_client: OptimizerLLM,
-    dry_run: bool = False,
-    max_attempts: int | None = None,
-    state: OptimizerState | None = None,
-    result_file: Path | None = None,
-    state_file: Path | None = None,
-) -> RunResult:
-    """Execute one complete commit-chef run and return its ``RunResult``."""
-    attempts_limit = max_attempts if max_attempts is not None else config.max_attempts
-    current_state = (
-        state
-        if state is not None
-        else load_state_from_git(repo_root, branch=config.state_branch)
-    )
-
-    # Step 1: Pick ONE unprocessed function from a tested file.
-    target = pick_next_target(
-        repo_root=repo_root,
-        config=config,
-        processed_hashes=current_state.processed_hashes(),
-    )
-    if target is None:
-        result = RunResult(
-            status="no_targets",
-            dry_run=dry_run,
-            reason="No unprocessed functions in tested target files.",
-        )
-        _export_outputs(result, current_state, result_file, state_file, dry_run)
-        return result
-
-    # Step 2: Run baseline ruff and pytest before touching anything.
-    baseline = run_baseline(repo_root, config)
-    if not baseline.ok:
-        result = RunResult(
-            status="baseline_failed",
-            dry_run=dry_run,
-            file_path=target.file_path,
-            qualname=target.qualname,
-            code_hash=target.code_hash,
-            reason=f"Baseline {baseline.stage} failed:\n{baseline.error}",
-        )
-        _export_outputs(result, current_state, result_file, state_file, dry_run)
-        return result
-
-    # Step 3-6: Ask LLM, patch, validate, retry up to max_attempts.
+    target: TargetFunction,
+    attempts_limit: int,
+    dry_run: bool,
+) -> tuple[RunResult, StateEntry]:
+    """Run up to ``attempts_limit`` LLM -> patch -> validate cycles on one target."""
     last_error: str | None = None
     attempts_used = 0
     for attempt in range(1, attempts_limit + 1):
@@ -183,19 +145,19 @@ def run_optimizer(
                 reason=llm_res.reason,
                 attempts=attempt,
             )
-            current_state.record(entry)
-            result = RunResult(
-                status="no_change",
-                dry_run=dry_run,
-                file_path=target.file_path,
-                qualname=target.qualname,
-                code_hash=target.code_hash,
-                reason=llm_res.reason,
-                attempts=attempt,
-                state_entry=entry.to_dict(),
+            return (
+                RunResult(
+                    status="no_change",
+                    dry_run=dry_run,
+                    file_path=target.file_path,
+                    qualname=target.qualname,
+                    code_hash=target.code_hash,
+                    reason=llm_res.reason,
+                    attempts=attempt,
+                    state_entry=entry.to_dict(),
+                ),
+                entry,
             )
-            _export_outputs(result, current_state, result_file, state_file, dry_run)
-            return result
 
         try:
             backup = apply_patch(repo_root, target, llm_res.updated_code, config)
@@ -209,7 +171,6 @@ def run_optimizer(
             last_error = f"{validation.stage} failed:\n{validation.error}"
             continue
 
-        # Success!
         branch_name = build_branch_name(target)
         if dry_run:
             # Keep the developer's working tree completely clean during --dry-run.
@@ -224,24 +185,23 @@ def run_optimizer(
             attempts=attempt,
             branch=None if dry_run else branch_name,
         )
-        current_state.record(entry)
-        result = RunResult(
-            status="optimized",
-            dry_run=dry_run,
-            file_path=target.file_path,
-            qualname=target.qualname,
-            code_hash=target.code_hash,
-            reason=llm_res.reason,
-            attempts=attempt,
-            branch_name=branch_name,
-            pr_title=build_pr_title(target),
-            pr_body=build_pr_body(target, llm_res.reason, attempt),
-            state_entry=entry.to_dict(),
+        return (
+            RunResult(
+                status="optimized",
+                dry_run=dry_run,
+                file_path=target.file_path,
+                qualname=target.qualname,
+                code_hash=target.code_hash,
+                reason=llm_res.reason,
+                attempts=attempt,
+                branch_name=branch_name,
+                pr_title=build_pr_title(target),
+                pr_body=build_pr_body(target, llm_res.reason, attempt),
+                state_entry=entry.to_dict(),
+            ),
+            entry,
         )
-        _export_outputs(result, current_state, result_file, state_file, dry_run)
-        return result
 
-    # All attempts exhausted: record `failed` so we don't retry forever.
     failure_reason = last_error or "All optimization attempts failed."
     entry = StateEntry(
         code_hash=target.code_hash,
@@ -251,19 +211,138 @@ def run_optimizer(
         reason=failure_reason,
         attempts=attempts_used,
     )
-    current_state.record(entry)
-    result = RunResult(
-        status="failed",
-        dry_run=dry_run,
-        file_path=target.file_path,
-        qualname=target.qualname,
-        code_hash=target.code_hash,
-        reason=failure_reason,
-        attempts=attempts_used,
-        state_entry=entry.to_dict(),
+    return (
+        RunResult(
+            status="failed",
+            dry_run=dry_run,
+            file_path=target.file_path,
+            qualname=target.qualname,
+            code_hash=target.code_hash,
+            reason=failure_reason,
+            attempts=attempts_used,
+            state_entry=entry.to_dict(),
+        ),
+        entry,
     )
-    _export_outputs(result, current_state, result_file, state_file, dry_run)
-    return result
+
+
+def run_optimizer(
+    repo_root: Path,
+    config: OptimizerConfig,
+    llm_client: OptimizerLLM,
+    dry_run: bool = False,
+    max_attempts: int | None = None,
+    max_functions: int | None = None,
+    state: OptimizerState | None = None,
+    result_file: Path | None = None,
+    state_file: Path | None = None,
+) -> RunResult:
+    """Execute one commit-chef run, advancing past no_change/failed targets.
+
+    Stops as soon as ONE function is optimized, ``max_functions`` targets have
+    been checked in this run, or no unprocessed functions remain. Every checked
+    ``no_change`` and ``failed`` hash is recorded in ``current_state``.
+    """
+    attempts_limit = max_attempts if max_attempts is not None else config.max_attempts
+    functions_limit = (
+        max_functions if max_functions is not None else config.max_functions_per_run
+    )
+    if functions_limit < 1:
+        raise ValueError("max_functions must be >= 1")
+
+    current_state = (
+        state
+        if state is not None
+        else load_state_from_git(repo_root, branch=config.state_branch)
+    )
+
+    # Step 1: Ensure at least one unprocessed function exists before running baseline.
+    first_target = pick_next_target(
+        repo_root=repo_root,
+        config=config,
+        processed_hashes=current_state.processed_hashes(),
+    )
+    if first_target is None:
+        result = RunResult(
+            status="no_targets",
+            dry_run=dry_run,
+            reason="No unprocessed functions in tested target files.",
+        )
+        _export_outputs(result, current_state, result_file, state_file, dry_run)
+        return result
+
+    # Step 2: Run baseline ruff and pytest ONCE before touching anything.
+    baseline = run_baseline(repo_root, config)
+    if not baseline.ok:
+        result = RunResult(
+            status="baseline_failed",
+            dry_run=dry_run,
+            file_path=first_target.file_path,
+            qualname=first_target.qualname,
+            code_hash=first_target.code_hash,
+            reason=f"Baseline {baseline.stage} failed:\n{baseline.error}",
+        )
+        _export_outputs(result, current_state, result_file, state_file, dry_run)
+        return result
+
+    # Step 3-6: Try up to functions_limit targets until ONE succeeds.
+    checked_summaries: list[dict[str, object]] = []
+    last_result: RunResult | None = None
+    target: TargetFunction | None = first_target
+
+    for _ in range(functions_limit):
+        if target is None:
+            break
+
+        step_result, entry = _optimize_single_target(
+            repo_root=repo_root,
+            config=config,
+            llm_client=llm_client,
+            target=target,
+            attempts_limit=attempts_limit,
+            dry_run=dry_run,
+        )
+        current_state.record(entry)
+        checked_summaries.append(
+            {
+                "file_path": target.file_path,
+                "qualname": target.qualname,
+                "status": step_result.status,
+                "attempts": step_result.attempts,
+                "reason": step_result.reason,
+            }
+        )
+
+        final_result = RunResult(
+            status=step_result.status,
+            dry_run=step_result.dry_run,
+            file_path=step_result.file_path,
+            qualname=step_result.qualname,
+            code_hash=step_result.code_hash,
+            reason=step_result.reason,
+            attempts=step_result.attempts,
+            branch_name=step_result.branch_name,
+            pr_title=step_result.pr_title,
+            pr_body=step_result.pr_body,
+            state_entry=step_result.state_entry,
+            checked_targets=tuple(checked_summaries),
+        )
+        last_result = final_result
+
+        if step_result.status == "optimized":
+            _export_outputs(final_result, current_state, result_file, state_file, dry_run)
+            return final_result
+
+        # No PR generated for this function — immediately move to the next unprocessed target.
+        target = pick_next_target(
+            repo_root=repo_root,
+            config=config,
+            processed_hashes=current_state.processed_hashes(),
+        )
+
+    assert last_result is not None
+    _export_outputs(last_result, current_state, result_file, state_file, dry_run)
+    return last_result
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -293,7 +372,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--max-attempts",
         type=int,
         default=None,
-        help="Override max LLM attempts from optimizer.yaml.",
+        help="Override max LLM attempts per function from optimizer.yaml.",
+    )
+    parser.add_argument(
+        "--max-functions",
+        type=int,
+        default=None,
+        help="Override max functions to check per run from optimizer.yaml.",
     )
     parser.add_argument(
         "--result-file",
@@ -325,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
             llm_client=llm_client,
             dry_run=args.dry_run,
             max_attempts=args.max_attempts,
+            max_functions=args.max_functions,
             result_file=args.result_file,
             state_file=args.state_file,
         )
@@ -333,6 +419,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     prefix = "[commit-chef --dry-run]" if result.dry_run else "[commit-chef]"
+    if len(result.checked_targets) > 1:
+        print(f"{prefix} checked={len(result.checked_targets)}")
+        for item in result.checked_targets:
+            print(
+                f"{prefix}   - {item['file_path']}::{item['qualname']} -> "
+                f"{item['status']} (attempts={item['attempts']})"
+            )
     print(f"{prefix} status={result.status} attempts={result.attempts}")
     if result.file_path and result.qualname:
         print(f"{prefix} target={result.file_path}::{result.qualname}")
