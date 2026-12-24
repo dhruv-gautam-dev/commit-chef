@@ -235,7 +235,7 @@ def commit_state_to_branch(
             f"Refusing to write optimizer state directly to protected branch {branch!r}"
         )
 
-    commit_message = message or "chore(commit-chef): update optimizer state"
+    commit_message = message or "chore: update optimizer state"
     has_local = _git_ref_exists(repo_root, f"refs/heads/{branch}")
     has_remote = _git_ref_exists(repo_root, f"refs/remotes/origin/{branch}")
 

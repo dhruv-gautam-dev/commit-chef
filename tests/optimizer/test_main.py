@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from optimizer.llm import OptimizationResult
-from optimizer.main import build_branch_name, run_optimizer
+from optimizer.main import build_branch_name, build_pr_title, run_optimizer
 from optimizer.scanner import OptimizerConfig, TargetFunction
 from optimizer.state import OptimizerState
 from optimizer.validator import ValidationResult
@@ -68,6 +68,7 @@ def test_build_branch_name_is_safe_and_descriptive(tmp_path: Path) -> None:
     branch = build_branch_name(target)
     assert branch == "commit-chef/math-add-one-12345678"
     assert branch != "main"
+    assert build_pr_title(target) == "perf: optimize Math.add_one"
 
 
 def test_run_stops_when_baseline_fails(tmp_path: Path) -> None:

@@ -83,7 +83,7 @@ def build_branch_name(target: TargetFunction) -> str:
 
 def build_pr_title(target: TargetFunction) -> str:
     """Return a concise Pull Request title for an optimized function."""
-    return f"perf(commit-chef): optimize {target.qualname}"
+    return f"perf: optimize {target.qualname}"
 
 
 def build_pr_body(target: TargetFunction, reason: str, attempts: int) -> str:
