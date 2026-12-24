@@ -1,0 +1,113 @@
+"""Unit tests for ``optimizer.llm``.
+
+Purpose:
+    Verifies environment-variable validation, minimal secret-free prompt
+    construction, OpenAI Structured Outputs parsing (with a mocked client),
+    refusal handling, and deterministic ``FakeLLMClient`` dry-run responses.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from optimizer.llm import (
+    FakeLLMClient,
+    LLMConfigError,
+    LLMResponseError,
+    OpenAIOptimizerClient,
+    OptimizationResult,
+    build_user_prompt,
+    get_openai_env,
+)
+from optimizer.scanner import TargetFunction
+
+
+def _sample_target(name: str = "sum_even_squares", body: str | None = None) -> TargetFunction:
+    src = body or (
+        "def sum_even_squares(numbers: list[int]) -> int:\n"
+        "    total = 0\n"
+        "    for value in numbers:\n"
+        "        if value % 2 == 0:\n"
+        "            squared = value * value\n"
+        "            total = total + squared\n"
+        "    return total\n"
+    )
+    return TargetFunction(
+        file_path="src/sample_app/metrics.py",
+        name=name,
+        qualname=name,
+        start_line=1,
+        decorator_start_line=1,
+        end_line=7,
+        indent="",
+        source=src,
+        body_source=src,
+        code_hash="deadbeef12345678",
+        is_async=False,
+        signature_dump="sync:sum_even_squares:...",
+        test_files=("tests/test_metrics.py",),
+    )
+
+
+def test_get_openai_env_raises_when_missing(monkeypatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    with pytest.raises(LLMConfigError, match="OPENAI_API_KEY, OPENAI_MODEL"):
+        get_openai_env()
+
+
+def test_build_user_prompt_includes_only_target_and_last_error() -> None:
+    target = _sample_target()
+    prompt = build_user_prompt(target, last_error="AssertionError: expected 20")
+    assert "src/sample_app/metrics.py" in prompt
+    assert "def sum_even_squares" in prompt
+    assert "AssertionError: expected 20" in prompt
+    assert ".env" not in prompt
+
+
+def test_openai_client_parses_structured_output() -> None:
+    expected = OptimizationResult(
+        updated_code=(
+            "def sum_even_squares(numbers: list[int]) -> int:\n"
+            "    return sum(v * v for v in numbers if v % 2 == 0)\n"
+        ),
+        changed=True,
+        reason="Simplify accumulator loop.",
+    )
+    mock_client = MagicMock()
+    mock_client.chat.completions.parse.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(parsed=expected, refusal=None))]
+    )
+
+    client = OpenAIOptimizerClient(api_key="sk-test", model="gpt-4o-mini", client=mock_client)
+    result = client.optimize(_sample_target())
+
+    assert result == expected
+    call_kwargs = mock_client.chat.completions.parse.call_args.kwargs
+    assert call_kwargs["model"] == "gpt-4o-mini"
+    assert call_kwargs["response_format"] is OptimizationResult
+
+
+def test_openai_client_raises_on_refusal() -> None:
+    mock_client = MagicMock()
+    mock_client.chat.completions.parse.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(parsed=None, refusal="Policy refusal"))]
+    )
+
+    client = OpenAIOptimizerClient(api_key="sk-test", model="gpt-4o-mini", client=mock_client)
+    with pytest.raises(LLMResponseError, match="refused"):
+        client.optimize(_sample_target())
+
+
+def test_fake_llm_client_dry_run_behavior() -> None:
+    fake = FakeLLMClient()
+    res = fake.optimize(_sample_target())
+    assert res.changed is True
+    assert "sum(value * value" in res.updated_code
+
+    other_res = fake.optimize(_sample_target(name="other_fn", body="def other_fn():\n    pass\n"))
+    assert other_res.changed is False
+    assert other_res.updated_code == ""

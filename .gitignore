@@ -1,0 +1,40 @@
+# ---------------------------------------------------------------------------
+# .gitignore — Keeps local artifacts, secrets, and caches out of Git.
+#
+# In commit-chef's architecture, this ensures sensitive files like .env and
+# temporary run outputs (.commit-chef-result.json) are never committed to
+# a PR branch or pushed to GitHub.
+# ---------------------------------------------------------------------------
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Packaging / build outputs
+build/
+dist/
+*.egg-info/
+
+# Environment variables / secrets (never commit real keys!)
+.env
+.env.*
+!.env.example
+
+# commit-chef temporary CI handoff output
+.commit-chef-result.json
+.commit-chef-state.json
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

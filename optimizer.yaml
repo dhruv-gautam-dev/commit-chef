@@ -1,0 +1,41 @@
+# ---------------------------------------------------------------------------
+# optimizer.yaml — Runtime configuration for commit-chef.
+#
+# Controls which folders the scanner is allowed to inspect and optimize, where
+# matching tests live, how many retries are allowed, and timeout/branch limits.
+# Protected paths (tests/, optimizer/, .github/, config files, .env*) are
+# always blocked in code even if someone accidentally adds them here.
+# ---------------------------------------------------------------------------
+
+# Directories eligible for optimization (relative POSIX paths from repo root).
+target_dirs:
+  - src
+
+# Directories searched for matching test files (test_<module>.py or <module>_test.py).
+test_dirs:
+  - tests
+
+# Extra glob patterns to exclude from scanning (merged with built-in protected paths).
+exclude_globs:
+  - "**/__init__.py"
+  - "**/migrations/**"
+
+# Skip tiny functions shorter than this many lines (including def line).
+min_lines: 4
+
+# Maximum LLM -> patch -> validate attempts before recording a `failed` result.
+max_attempts: 3
+
+# Base branch targeted by Pull Requests (commit-chef never commits directly here).
+base_branch: main
+
+# Separate Git branch holding `state.json` (processed hashes: optimized, no_change, failed).
+state_branch: optimizer-state
+
+# Label applied to Pull Requests created by commit-chef (used to detect open PRs).
+pr_label: commit-chef
+
+# Subprocess safety limits for validator.py.
+ruff_timeout_seconds: 60
+pytest_timeout_seconds: 300
+max_error_chars: 4000

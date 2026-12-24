@@ -1,0 +1,50 @@
+# ---------------------------------------------------------------------------
+# pyproject.toml — Project metadata, dependencies, and tool configuration.
+#
+# Defines:
+#   - Runtime dependencies used by commit-chef (`openai`, `pydantic`, `pyyaml`)
+#   - Dev dependencies (`pytest`, `ruff`)
+#   - Shared Ruff linter and Pytest settings so local runs and CI match
+# ---------------------------------------------------------------------------
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "commit-chef"
+version = "0.1.0"
+description = "Daily agentic Python code optimizer that opens one safe GitHub PR per day."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.60.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+commit-chef = "optimizer.main:main"
+
+[tool.setuptools.packages.find]
+include = ["optimizer*", "sample_app*"]
+where = [".", "src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "optimizer", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]

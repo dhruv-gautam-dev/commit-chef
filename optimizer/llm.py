@@ -1,0 +1,205 @@
+"""OpenAI Structured Outputs client and offline ``FakeLLMClient`` for dry-runs.
+
+Purpose:
+    Asks an LLM to suggest a safe, behavior-preserving optimization for ONE
+    Python function and returns a strictly typed ``OptimizationResult``.
+
+How it works:
+    - Defines ``OptimizationResult`` (Pydantic model) with ``updated_code``,
+      ``changed`` (bool), and ``reason``.
+    - ``OpenAIOptimizerClient`` reads ``OPENAI_API_KEY`` and ``OPENAI_MODEL``
+      solely from environment variables (never hardcoding keys and never
+      reading or sending ``.env`` files or unrelated repo files).
+    - Sends only the target function source, its path/name, and the previous
+      validation error (if retrying).
+    - ``FakeLLMClient`` provides a deterministic offline response for
+      ``--dry-run`` with zero network calls or API keys.
+
+Architecture role:
+    Called by ``main.py`` inside the retry loop (up to 3 attempts). Its output
+    is handed to ``patcher.py`` when ``changed`` is ``True``, or recorded as
+    ``no_change`` on ``optimizer-state`` when ``changed`` is ``False``.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Protocol
+
+from openai import OpenAI
+from pydantic import BaseModel, Field
+
+from optimizer.scanner import TargetFunction
+
+SYSTEM_PROMPT = """You are commit-chef, a careful Python code optimization assistant.
+You receive ONE Python function (and optionally the error from your previous attempt).
+
+Rules you MUST follow:
+1. Keep the EXACT function name, async/sync kind, parameter list, defaults, type annotations,
+   return annotation, and observable behavior (including exceptions and edge cases).
+2. Do NOT add new external dependencies or extra top-level statements/imports.
+3. Return ONLY the single function definition in `updated_code` (omit decorator lines;
+   the patcher preserves the original decorators automatically).
+4. Prefer meaningful, readable improvements (performance, clarity, avoiding redundant work).
+5. "No change needed" is a VALID and good answer. If the function is already clean and
+   efficient, set `changed` to false, leave `updated_code` empty, and briefly explain why.
+6. Never guess or request secrets, credentials, or `.env` files.
+"""
+
+
+class LLMConfigError(RuntimeError):
+    """Raised when required OpenAI environment variables are missing."""
+
+
+class LLMResponseError(RuntimeError):
+    """Raised when the LLM fails to return a valid structured response."""
+
+
+class OptimizationResult(BaseModel):
+    """Structured output returned by the LLM for one optimization attempt."""
+
+    updated_code: str = Field(
+        description=(
+            "The full updated Python function definition without decorators, or empty if unchanged."
+        )
+    )
+    changed: bool = Field(
+        description="True if a worthwhile optimization is proposed; False if no change is needed."
+    )
+    reason: str = Field(
+        description="Short, clear explanation of the optimization or why no change is needed."
+    )
+
+
+class OptimizerLLM(Protocol):
+    """Minimal protocol implemented by both real and dry-run LLM clients."""
+
+    def optimize(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
+        """Suggest an optimization (or no change) for ``target``."""
+        ...
+
+
+def build_user_prompt(target: TargetFunction, last_error: str | None = None) -> str:
+    """Build a minimal, secret-free prompt containing only the target function."""
+    parts = [
+        f"File: {target.file_path}",
+        f"Function: {target.qualname}",
+        "",
+        "Original function (do not include decorators in updated_code):",
+        "```python",
+        target.body_source.rstrip(),
+        "```",
+    ]
+    if last_error:
+        parts.extend(
+            [
+                "",
+                (
+                    "Your previous attempt failed validation with this error. "
+                    "Fix it or return changed=false:"
+                ),
+                "```text",
+                last_error.strip(),
+                "```",
+            ]
+        )
+    return "\n".join(parts)
+
+
+def get_openai_env() -> tuple[str, str]:
+    """Read ``OPENAI_API_KEY`` and ``OPENAI_MODEL`` from environment variables."""
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    model = os.environ.get("OPENAI_MODEL", "").strip()
+
+    missing: list[str] = []
+    if not api_key:
+        missing.append("OPENAI_API_KEY")
+    if not model:
+        missing.append("OPENAI_MODEL")
+
+    if missing:
+        names = ", ".join(missing)
+        raise LLMConfigError(
+            f"Missing required environment variable(s): {names}. "
+            "Set them in your shell or GitHub Secrets, or pass --dry-run."
+        )
+    return api_key, model
+
+
+class OpenAIOptimizerClient:
+    """OpenAI API client using Structured Outputs (``OptimizationResult``)."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        client: Any | None = None,
+    ) -> None:
+        if api_key is None or model is None:
+            env_key, env_model = get_openai_env()
+            api_key = api_key if api_key is not None else env_key
+            model = model if model is not None else env_model
+
+        if not api_key.strip():
+            raise LLMConfigError("OPENAI_API_KEY must not be empty")
+        if not model.strip():
+            raise LLMConfigError("OPENAI_MODEL must not be empty")
+
+        self.model = model
+        self._client = client if client is not None else OpenAI(api_key=api_key)
+
+    def optimize(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
+        """Call OpenAI Structured Outputs and return an ``OptimizationResult``."""
+        user_prompt = build_user_prompt(target, last_error=last_error)
+
+        response = self._client.chat.completions.parse(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format=OptimizationResult,
+            temperature=0.2,
+        )
+
+        message = response.choices[0].message
+        if getattr(message, "refusal", None):
+            raise LLMResponseError(f"LLM refused request: {message.refusal}")
+        parsed = getattr(message, "parsed", None)
+        if parsed is None:
+            raise LLMResponseError("LLM returned no parsed structured output")
+        if isinstance(parsed, OptimizationResult):
+            return parsed
+        return OptimizationResult.model_validate(parsed)
+
+
+class FakeLLMClient:
+    """Deterministic offline LLM client used by ``--dry-run`` and tests."""
+
+    def __init__(self, result: OptimizationResult | None = None) -> None:
+        self._fixed_result = result
+
+    def optimize(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
+        """Return a canned safe optimization without making any network call."""
+        if self._fixed_result is not None:
+            return self._fixed_result
+
+        if target.name == "sum_even_squares" and "total = total + squared" in target.body_source:
+            return OptimizationResult(
+                updated_code=(
+                    "def sum_even_squares(numbers: list[int]) -> int:\n"
+                    '    """Return the sum of squares of all even integers in ``numbers``."""\n'
+                    "    return sum(value * value for value in numbers if value % 2 == 0)\n"
+                ),
+                changed=True,
+                reason=(
+                    "[dry-run] Replaced manual accumulator loop with a generator expression "
+                    "passed to sum() for clarity and conciseness."
+                ),
+            )
+
+        return OptimizationResult(
+            updated_code="",
+            changed=False,
+            reason=f"[dry-run] No change proposed for {target.qualname}.",
+        )
