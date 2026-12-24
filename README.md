@@ -136,59 +136,99 @@ permissions:
 
 `commit-chef` works as a **centralized reusable GitHub Actions workflow (`workflow_call`)**. You do **not** need to copy `optimizer/` into your other repositories.
 
-In any target Python repo (for example `hireme-ai`), add just **two files**:
+> **Prerequisite in the target repo:** `commit-chef` only optimizes Python files that have a matching test file (`test_<name>.py` or `<name>_test.py`) inside `test_dirs`, and both `ruff check` and `pytest` must pass before editing starts.
 
-1. **`optimizer.yaml`** (pointing at that repo's code & test folders):
+Add these **2 files** to the target repository:
 
-   ```yaml
-   target_dirs:
-     - app          # replace with hireme-ai's source folder(s)
-   test_dirs:
-     - tests        # replace with hireme-ai's test folder(s)
-   min_lines: 4
-   max_attempts: 3
-   base_branch: main
-   state_branch: optimizer-state
-   pr_label: commit-chef
-   ```
+#### File 1: `optimizer.yaml`
+- **Where to add:** Root of the target repository (e.g. `<target-repo>/optimizer.yaml`)
 
-2. **`.github/workflows/commit-chef.yml`**:
+```yaml
+# ---------------------------------------------------------------------------
+# optimizer.yaml — Tells commit-chef which folders to scan in THIS repository.
+# ---------------------------------------------------------------------------
 
-   ```yaml
-   name: commit-chef
+target_dirs:
+  - src            # folders containing Python code to optimize (e.g. src, app, backend)
 
-   on:
-     schedule:
-       - cron: "30 3 * * *" # 9:00 AM IST daily
-     workflow_dispatch:
-       inputs:
-         dry_run:
-           type: boolean
-           default: false
+test_dirs:
+  - tests          # folders containing matching test_<module>.py files
 
-   permissions:
-     contents: write
-     pull-requests: write
+exclude_globs:
+  - "**/__init__.py"
+  - "**/migrations/**"
 
-   jobs:
-     optimize:
-       uses: <YOUR_GITHUB_USERNAME>/commit-chef/.github/workflows/optimize.yml@main
-       with:
-         dry_run: ${{ inputs.dry_run || false }}
-         base_branch: main          # optional (default: main)
-         python_version: "3.12"     # optional (default: 3.12)
-         # install_command: "pip install -r backend/requirements.txt"  # optional
-       secrets:
-         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-         OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
-         OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
-         # COMMIT_CHEF_TOKEN: ${{ secrets.COMMIT_CHEF_TOKEN }} # only if commit-chef repo is private
-   ```
+min_lines: 4
+max_attempts: 3
+base_branch: main
+state_branch: optimizer-state
+pr_label: commit-chef
+ruff_timeout_seconds: 60
+pytest_timeout_seconds: 300
+max_error_chars: 4000
+```
 
-3. In **`hireme-ai`'s GitHub settings**:
-   - Add the 3 secrets (`OPENAI_API_KEY`, `OPENAI_MODEL`, and optional `OPENAI_BASE_URL`).
-   - Enable **Read and write permissions** + **Allow GitHub Actions to create and approve pull requests** under **Settings -> Actions -> General**.
-   - Make `commit-chef` **public**, *or* if keeping it **private**, enable reusable workflow access for your other repos and pass a read-only `COMMIT_CHEF_TOKEN` secret.
+**Minimal changes needed:**
+| Field | What to change |
+| --- | --- |
+| `target_dirs` | Replace with the folder(s) containing your Python code (e.g. `backend`, `src`, or `app`). |
+| `test_dirs` | Replace with the folder(s) containing your `test_*.py` files (e.g. `tests` or `backend/tests`). |
+| `base_branch` | Change only if the repo uses `master` instead of `main`. |
+| Everything else | Leave as default. |
+
+#### File 2: `.github/workflows/commit-chef.yml`
+- **Where to add:** `<target-repo>/.github/workflows/commit-chef.yml` *(must be inside `.github/workflows/` at the repo root so GitHub Actions detects it)*
+
+```yaml
+# ---------------------------------------------------------------------------
+# .github/workflows/commit-chef.yml — Calls the centralized commit-chef workflow.
+# ---------------------------------------------------------------------------
+
+name: commit-chef
+
+on:
+  schedule:
+    - cron: "30 3 * * *" # 9:00 AM IST daily
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Test without pushing or opening a PR"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  optimize:
+    uses: dhruv-gautam-dev/commit-chef/.github/workflows/optimize.yml@main
+    with:
+      dry_run: ${{ inputs.dry_run || false }}
+      base_branch: main          # change only if default branch is not main
+      python_version: "3.12"     # match the repo's Python version (e.g. "3.11")
+      # install_command: "python -m pip install -r backend/requirements.txt"
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+      OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+      # COMMIT_CHEF_TOKEN: ${{ secrets.COMMIT_CHEF_TOKEN }} # only if commit-chef repo is private
+```
+
+**Minimal changes needed:**
+| Field | What to change |
+| --- | --- |
+| `uses` | Already points to `dhruv-gautam-dev/commit-chef`; change only if you fork or rename it. |
+| `python_version` | Match the target repo's `.python-version` (for example `"3.11"` for `hireme-ai`). |
+| `base_branch` | Change only if the repo uses `master` instead of `main`. |
+| `install_command` | Uncomment only if dependencies live in a subfolder (e.g. `backend/requirements.txt`) instead of root `pyproject.toml` / `requirements.txt`. |
+| `COMMIT_CHEF_TOKEN` | Uncomment only if the `commit-chef` repository itself is private. |
+
+#### Target Repo GitHub Settings (one-time)
+1. **Settings -> Secrets and variables -> Actions**: add `OPENAI_API_KEY`, `OPENAI_MODEL`, and (for Gemini) `OPENAI_BASE_URL`.
+2. **Settings -> Actions -> General**: select **Read and write permissions** and check **Allow GitHub Actions to create and approve pull requests**, then click **Save**.
+3. If `commit-chef` is **private**, allow access in `commit-chef`'s **Settings -> Actions -> General -> Access** and pass a read-only `COMMIT_CHEF_TOKEN` secret.
+4. Run **Actions -> commit-chef -> Run workflow** with `dry_run: true` first to verify before running for real.
 
 ### 5. Safety Rules Enforced
 
