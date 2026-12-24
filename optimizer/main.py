@@ -263,15 +263,12 @@ def _has_docstring(target: TargetFunction) -> bool:
         return False
 
 
-def _select_comment_candidate(checked_objects: list[TargetFunction]) -> TargetFunction | None:
-    """Pick the best fallback target for documentation (undocumented, longest first)."""
-    if not checked_objects:
-        return None
-    ranked = sorted(
+def _rank_comment_candidates(checked_objects: list[TargetFunction]) -> list[TargetFunction]:
+    """Rank checked targets for fallback docs (undocumented first, then longest)."""
+    return sorted(
         checked_objects,
         key=lambda t: (int(_has_docstring(t)), -(t.end_line - t.start_line + 1), t.file_path),
     )
-    return ranked[0]
 
 
 def _document_target(
@@ -281,17 +278,21 @@ def _document_target(
     target: TargetFunction,
     attempts_limit: int,
     dry_run: bool,
-) -> tuple[RunResult, StateEntry] | None:
-    """Try adding docstring/inline comments without changing executable behavior."""
+) -> tuple[RunResult | None, StateEntry | None, str]:
+    """Try adding docstring/inline comments without changing executable behavior.
+
+    Returns ``(result, state_entry, "")`` on success, or ``(None, None, reason)``
+    explaining why documentation was skipped or failed.
+    """
     comment_fn = getattr(llm_client, "comment", None)
     if comment_fn is None:
-        return None
+        return None, None, "LLM client does not support comment fallback."
 
     last_error: str | None = None
     for attempt in range(1, attempts_limit + 1):
         llm_res = comment_fn(target, last_error=last_error)
         if not llm_res.changed:
-            return None
+            return None, None, f"LLM declined comment change: {llm_res.reason}"
 
         try:
             backup = apply_patch(
@@ -335,8 +336,9 @@ def _document_target(
                 state_entry=entry.to_dict(),
             ),
             entry,
+            "",
         )
-    return None
+    return None, None, last_error or "All comment fallback attempts failed."
 
 
 def run_optimizer(
@@ -455,12 +457,11 @@ def run_optimizer(
             processed_hashes=current_state.processed_hashes(),
         )
 
-    # Step 7 (fallback): If no optimization PR was generated, try adding docs/comments to one
-    # complex function checked in this run (verified AST-identical in executable behavior).
-    if config.enable_comment_fallback:
-        comment_target = _select_comment_candidate(checked_objects)
-        if comment_target is not None:
-            doc_outcome = _document_target(
+    # Step 7 (fallback): If no optimization PR was generated, try adding docs/comments to
+    # checked functions in priority order (undocumented, longest first).
+    if config.enable_comment_fallback and getattr(llm_client, "comment", None) is not None:
+        for comment_target in _rank_comment_candidates(checked_objects):
+            doc_result, doc_entry, skip_reason = _document_target(
                 repo_root=repo_root,
                 config=config,
                 llm_client=llm_client,
@@ -468,8 +469,7 @@ def run_optimizer(
                 attempts_limit=attempts_limit,
                 dry_run=dry_run,
             )
-            if doc_outcome is not None:
-                doc_result, doc_entry = doc_outcome
+            if doc_result is not None and doc_entry is not None:
                 current_state.record(doc_entry)
                 checked_summaries.append(
                     {
@@ -497,9 +497,33 @@ def run_optimizer(
                 _export_outputs(final_doc, current_state, result_file, state_file, dry_run)
                 return final_doc
 
+            checked_summaries.append(
+                {
+                    "file_path": comment_target.file_path,
+                    "qualname": comment_target.qualname,
+                    "status": "comment_skipped",
+                    "attempts": 0,
+                    "reason": skip_reason,
+                }
+            )
+
     assert last_result is not None
-    _export_outputs(last_result, current_state, result_file, state_file, dry_run)
-    return last_result
+    final_no_pr = RunResult(
+        status=last_result.status,
+        dry_run=last_result.dry_run,
+        file_path=last_result.file_path,
+        qualname=last_result.qualname,
+        code_hash=last_result.code_hash,
+        reason=last_result.reason,
+        attempts=last_result.attempts,
+        branch_name=last_result.branch_name,
+        pr_title=last_result.pr_title,
+        pr_body=last_result.pr_body,
+        state_entry=last_result.state_entry,
+        checked_targets=tuple(checked_summaries),
+    )
+    _export_outputs(final_no_pr, current_state, result_file, state_file, dry_run)
+    return final_no_pr
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -579,9 +603,10 @@ def main(argv: list[str] | None = None) -> int:
     if len(result.checked_targets) > 1:
         print(f"{prefix} checked={len(result.checked_targets)}")
         for item in result.checked_targets:
+            extra = f" — {item['reason']}" if item["status"] == "comment_skipped" else ""
             print(
                 f"{prefix}   - {item['file_path']}::{item['qualname']} -> "
-                f"{item['status']} (attempts={item['attempts']})"
+                f"{item['status']} (attempts={item['attempts']}){extra}"
             )
     print(f"{prefix} status={result.status} attempts={result.attempts}")
     if result.file_path and result.qualname:
