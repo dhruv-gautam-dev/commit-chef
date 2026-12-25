@@ -2,7 +2,7 @@
 # .github/workflows/optimize.yml — Reusable daily workflow for commit-chef.
 #
 # Purpose:
-#   Runs commit-chef once every day at 9:00 AM IST (03:30 UTC), manually via
+#   Runs commit-chef once every day at 4:17 AM IST (22:47 UTC), manually via
 #   workflow_dispatch, OR from ANY other Python repository (e.g. hireme-ai) via
 #   GitHub Actions `workflow_call`.
 #
@@ -23,8 +23,8 @@ name: commit-chef
 
 on:
   schedule:
-    # 03:30 UTC == 09:00 AM IST daily
-    - cron: "30 3 * * *"
+    # 22:47 UTC == 04:17 AM IST daily (off-peak minute to reduce GitHub cron delay)
+    - cron: "47 22 * * *"
   workflow_dispatch:
     inputs:
       dry_run:

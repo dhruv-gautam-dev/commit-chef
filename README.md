@@ -28,7 +28,7 @@ Every outcome (`optimized`, `no_change`, and `failed`) is saved on a separate or
 | `optimizer/llm.py` | OpenAI Structured Outputs client + offline `FakeLLMClient` (`--dry-run`) |
 | `optimizer/main.py` | CLI orchestrator (`--dry-run`, `--result-file`, `--state-file`) |
 | `optimizer.yaml` | Target folders, test folders, exclusions, attempt limits, and timeouts |
-| `.github/workflows/optimize.yml` | Daily schedule (`30 3 * * *` = 9:00 AM IST) + `workflow_dispatch` |
+| `.github/workflows/optimize.yml` | Daily schedule (`47 22 * * *` = 4:17 AM IST) + `workflow_dispatch` |
 | `src/sample_app/metrics.py` | Small sample module (with `tests/test_metrics.py`) for out-of-the-box dry-runs |
 
 ## Local Setup (Windows PowerShell)
@@ -131,7 +131,7 @@ permissions:
 
 ### 3. Schedule & Manual Runs
 
-- **Automatic:** Runs daily at `30 3 * * *` (**9:00 AM IST / 03:30 UTC**).
+- **Automatic:** Runs daily at `47 22 * * *` (**4:17 AM IST / 22:47 UTC** — off-peak minute to avoid GitHub cron delays).
 - **Manual:** Go to **Actions -> commit-chef -> Run workflow**. Toggle `dry_run` on to verify the workflow end to end without pushing or opening a PR.
 
 ### 4. Use `commit-chef` on Any Other Repo (e.g. `hireme-ai`)
@@ -192,7 +192,7 @@ name: commit-chef
 
 on:
   schedule:
-    - cron: "30 3 * * *" # 9:00 AM IST daily
+    - cron: "47 22 * * *" # 4:17 AM IST daily (off-peak minute)
   workflow_dispatch:
     inputs:
       dry_run:
