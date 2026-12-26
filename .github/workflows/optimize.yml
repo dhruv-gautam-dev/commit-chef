@@ -157,12 +157,15 @@ jobs:
           # Install target repository dependencies (custom command overrides auto-detect).
           if [ -n "$INSTALL_COMMAND" ]; then
             eval "$INSTALL_COMMAND"
-          elif [ -f pyproject.toml ]; then
-            python -m pip install -e ".[dev]" || python -m pip install -e .
-          elif [ -f requirements.txt ]; then
-            python -m pip install -r requirements.txt
-            if [ -f requirements-dev.txt ]; then
-              python -m pip install -r requirements-dev.txt
+          else
+            if [ -f requirements.txt ]; then
+              python -m pip install -r requirements.txt
+              if [ -f requirements-dev.txt ]; then
+                python -m pip install -r requirements-dev.txt
+              fi
+            fi
+            if [ -f pyproject.toml ] && grep -Eq '^\[project\]' pyproject.toml; then
+              python -m pip install -e ".[dev]" || python -m pip install -e .
             fi
           fi
 

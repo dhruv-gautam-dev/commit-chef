@@ -328,6 +328,123 @@ Every AI edit must pass automated AST checks before validation:
 - [ ] GitHub Secrets and Actions PR permissions are configured.
 - [ ] First manual run with `dry_run: true` turned green ✅.
 
+## AI Prompt Templates (Audit & Configure Any Repo)
+
+Anyone can copy and paste these prompts into an AI coding assistant inside **any** Python repository to check readiness or integrate with `commit-chef` automatically. Replace `<COMMIT_CHEF_OWNER>` if you forked this repository (default: `dhruv-gautam-dev`).
+
+### Template 1: Readiness Audit Prompt (Read-Only)
+
+Use this **first** to check what is already ready and what is missing without modifying any files:
+
+````text
+Audit this repository (READ-ONLY — do NOT modify, create, commit, or push any files) to check whether it is ready to integrate with the centralized reusable GitHub Actions workflow `commit-chef` (`dhruv-gautam-dev/commit-chef/.github/workflows/optimize.yml@main`).
+
+CHECK EVERY ITEM BELOW
+
+1. Git & Security Hygiene
+   - Confirm the default branch (`main` vs `master`) and whether a GitHub remote is configured.
+   - Check that no `.env` file or hardcoded API keys/secrets are tracked by Git.
+   - Check that `.gitignore` ignores `.env`, `.env.*` (keeping `!.env.example`), `.venv/`, `__pycache__/`, `.pytest_cache/`, and `.ruff_cache/`.
+   - Confirm there is NO copied `optimizer/` directory in this repo (it should use the reusable workflow only).
+
+2. Python Version & Dependencies
+   - Check `.python-version` and/or `requires-python` in `pyproject.toml` (must be Python 3.11+).
+   - Check whether root `pyproject.toml` or `requirements.txt` exists (or if a custom `install_command` is needed for subfolder deps).
+   - Flag any obvious dependency issues or typos.
+
+3. `optimizer.yaml` (at repo root)
+   - Check if it exists and parses as valid YAML.
+   - Verify `target_dirs`, `test_dirs`, `base_branch`, `exclude_globs`, `min_lines`, `max_attempts`, `max_functions_per_run`, and `enable_comment_fallback`.
+   - Confirm `target_dirs` and `test_dirs` point to real folders in this repo.
+
+4. `.github/workflows/commit-chef.yml`
+   - Check if it exists at `.github/workflows/commit-chef.yml` and parses as valid YAML.
+   - Confirm it calls `uses: dhruv-gautam-dev/commit-chef/.github/workflows/optimize.yml@main`.
+   - Confirm `permissions:` includes `contents: write` and `pull-requests: write`.
+   - Confirm triggers include `schedule` (recommended off-peak: `"47 22 * * *"` = 4:17 AM IST) and `workflow_dispatch` with optional boolean `dry_run`.
+   - Confirm `python_version` and `base_branch` match this repo.
+   - Confirm it passes secrets: `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL` (and note `COMMIT_CHEF_TOKEN` only if `commit-chef` is private).
+   - Check whether `skip_if_pr_open` is set (default `false` allows parallel PRs).
+
+5. Test Coverage & Eligible Functions
+   - List every Python file inside `target_dirs` (excluding `__init__.py` and `migrations/`).
+   - For each file, check if a matching test file (`test_<module>.py` or `<module>_test.py`) exists inside `test_dirs`.
+   - List eligible functions (>= `min_lines`, top-level functions or class methods, excluding `__init__` and nested inner functions).
+   - Check whether tests are offline-safe (no real API keys or live network calls required, since `commit-chef` strips all secrets before running `pytest`).
+   - Flag any module that creates API clients or reads secrets at import time.
+
+6. Baseline Health (run from repo root with NO extra path args, matching commit-chef)
+   - Run `ruff check .` (if installed) and report exact errors, if any.
+   - Run `pytest` (if installed) from the repo root with no folder argument and report pass/fail count or missing dependencies.
+
+OUTPUT FORMAT
+1. A concise **Readiness Table**: `Check | Status (PASS / WARN / FAIL) | Details`.
+2. Overall verdict: **READY**, **READY WITH WARNINGS**, or **NOT READY**.
+3. If anything is `FAIL` or `WARN`, list the exact minimal fixes needed (in priority order).
+4. Short reminder of the one-time GitHub Settings checklist (3 Secrets: `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`; plus *Settings -> Actions -> General -> Read and write permissions* and *Allow GitHub Actions to create and approve pull requests*).
+````
+
+### Template 2: Auto-Configure Prompt (Set Up Any Repo)
+
+Use this **after** running the audit prompt to generate the minimal files and make the repo pass baseline checks:
+
+````text
+Configure this repository to integrate with the centralized reusable GitHub Actions workflow `commit-chef` (`dhruv-gautam-dev/commit-chef/.github/workflows/optimize.yml@main`).
+
+Keep changes minimal and safe. Do NOT copy the `optimizer/` package into this repo, do NOT commit or push, and do NOT modify unrelated app logic without asking me first.
+
+TASKS
+1. Inspect the repository first:
+   - Identify source folder(s), test folder(s), Python version, default branch (`main` vs `master`), and dependency file (`pyproject.toml` or `requirements.txt`).
+
+2. Create `optimizer.yaml` at the repo root:
+   - `target_dirs`: list the real Python source folder(s).
+   - `test_dirs`: list the real test folder(s).
+   - `exclude_globs: ["**/__init__.py", "**/migrations/**"]`
+   - `min_lines: 4`, `max_attempts: 3`, `max_functions_per_run: 5`, `enable_comment_fallback: true`
+   - `base_branch`: match this repo's default branch.
+   - `state_branch: "optimizer-state"`, `pr_label: "commit-chef"`
+   - `ruff_timeout_seconds: 60`, `pytest_timeout_seconds: 300`, `max_error_chars: 4000`
+   - Add a short header comment explaining the file's purpose.
+
+3. Create `.github/workflows/commit-chef.yml`:
+   - Triggers:
+     - `schedule`: `- cron: "47 22 * * *"` (4:17 AM IST daily, off-peak)
+     - `workflow_dispatch`: optional boolean input `dry_run` (default `false`)
+   - Permissions: `contents: write` and `pull-requests: write`
+   - Job `optimize` calling `uses: dhruv-gautam-dev/commit-chef/.github/workflows/optimize.yml@main`
+   - Pass `with:` inputs: `dry_run`, `base_branch`, `python_version` (3.11+, matching this repo), `skip_if_pr_open: false`, and `install_command` only if dependencies live in a subfolder.
+   - Pass `secrets:`: `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL` (plus commented `COMMIT_CHEF_TOKEN` if `commit-chef` is private).
+   - Add a short header comment explaining the file's purpose.
+
+4. Hygiene files:
+   - Update `.gitignore` to ignore `.env`, `.env.*` (keeping `!.env.example`), `.venv/`, `__pycache__/`, `.pytest_cache/`, and `.ruff_cache/`.
+   - Add or verify `.python-version` (3.11+) matching `commit-chef.yml`.
+   - Ensure `pyproject.toml` sets `[tool.pytest.ini_options]` `testpaths` if tests live in a non-default folder so `python -m pytest` works from the repo root with no arguments.
+
+5. Ensure matching offline unit tests exist:
+   - For any module to be optimized, add a fast, 100% offline `test_<module>.py` (mock external APIs/DB/network calls; do not delete existing tests).
+   - Ensure existing tests that accidentally call live network APIs are mocked cleanly.
+
+6. Verify YAML, `ruff`, and `pytest` baseline:
+   - Validate `optimizer.yaml` and `.github/workflows/commit-chef.yml` with `yaml.safe_load`.
+   - Run `ruff check .` (install `ruff` into `.venv` if missing).
+     - If existing app files have `ruff` errors, list them clearly and ask before changing app code or adding `[tool.ruff.lint]` ignores.
+     - Ensure all new/edited test files pass `ruff check` cleanly.
+   - Run `python -m pytest` from the repo root with no path arguments and confirm all tests pass offline.
+
+RULES
+- Never hardcode secrets or create/commit `.env` files.
+- Keep changes minimal and clean.
+- Do NOT commit or push.
+
+WHEN DONE
+Summarize:
+1. All files created/updated and which modules/functions are now eligible for `commit-chef`.
+2. `ruff check .` and `pytest` baseline results (and any remaining blockers).
+3. Reminder of the one-time GitHub Settings (3 Secrets + Actions read/write & PR permissions) and running `dry_run: true` first.
+````
+
 ## Recommended Branch Protection
 
 On GitHub (**Settings -> Branches -> Add rule** for `main`):
