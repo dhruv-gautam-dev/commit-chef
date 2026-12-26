@@ -31,8 +31,26 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-StateStatus = Literal["optimized", "documented", "no_change", "failed"]
-VALID_STATUSES: tuple[StateStatus, ...] = ("optimized", "documented", "no_change", "failed")
+StateStatus = Literal[
+    "optimized",
+    "documented",
+    "no_change",
+    "failed",
+    "test_pr_open",
+    "test_merged",
+    "test_pr_closed",
+    "test_failed",
+]
+VALID_STATUSES: tuple[StateStatus, ...] = (
+    "optimized",
+    "documented",
+    "no_change",
+    "failed",
+    "test_pr_open",
+    "test_merged",
+    "test_pr_closed",
+    "test_failed",
+)
 DEFAULT_STATE_BRANCH = "optimizer-state"
 DEFAULT_STATE_FILENAME = "state.json"
 
@@ -116,12 +134,30 @@ class OptimizerState:
     entries: dict[str, StateEntry] = field(default_factory=dict)
 
     def is_processed(self, code_hash: str) -> bool:
-        """Return ``True`` if ``code_hash`` has already been processed."""
-        return code_hash in self.entries
+        """Return ``True`` if ``code_hash`` should currently be skipped.
+
+        Functions with status ``test_merged`` are intentionally treated as
+        eligible so they proceed to optimization even though their code hash
+        is unchanged.
+        """
+        entry = self.entries.get(code_hash)
+        return entry is not None and entry.status != "test_merged"
 
     def processed_hashes(self) -> set[str]:
-        """Return the set of all processed function hashes."""
-        return set(self.entries.keys())
+        """Return hashes that should be skipped during scanning."""
+        return {
+            code_hash
+            for code_hash, entry in self.entries.items()
+            if entry.status != "test_merged"
+        }
+
+    def pending_test_pr_entries(self) -> list[StateEntry]:
+        """Return all entries currently waiting on an open test PR."""
+        return [
+            entry
+            for entry in self.entries.values()
+            if entry.status == "test_pr_open" and entry.branch
+        ]
 
     def record(self, entry: StateEntry) -> None:
         """Insert or update a processed function record."""
@@ -164,6 +200,59 @@ class OptimizerState:
         except json.JSONDecodeError as exc:
             raise StateError(f"Failed to parse state JSON: {exc}") from exc
         return cls.from_dict(data)
+
+
+def load_pr_statuses_file(path: Path) -> dict[str, str]:
+    """Load a ``code_hash -> "merged" | "closed" | "open"`` JSON mapping."""
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise StateError(f"Failed to parse PR statuses JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise StateError("PR statuses JSON root must be an object")
+    return {str(k): str(v).lower() for k, v in raw.items()}
+
+
+def reconcile_test_pr_states(state: OptimizerState, pr_statuses: dict[str, str]) -> int:
+    """Transition ``test_pr_open`` entries based on GitHub PR outcomes.
+
+    - ``"merged"`` -> ``"test_merged"`` (eligible for optimization with same hash)
+    - ``"closed"`` -> ``"test_pr_closed"`` (skipped until code hash changes)
+    - ``"open"``   -> kept as ``"test_pr_open"`` (skipped)
+
+    Returns the number of entries whose status changed.
+    """
+    updated = 0
+    for code_hash, pr_state in pr_statuses.items():
+        entry = state.entries.get(code_hash)
+        if entry is None or entry.status != "test_pr_open":
+            continue
+        new_status: StateStatus | None = None
+        new_reason = entry.reason
+        if pr_state == "merged":
+            new_status = "test_merged"
+            new_reason = "Test PR merged; function is now eligible for optimization."
+        elif pr_state == "closed":
+            new_status = "test_pr_closed"
+            new_reason = "Test PR closed without merging; skipping until code changes."
+
+        if new_status is not None:
+            state.record(
+                StateEntry(
+                    code_hash=entry.code_hash,
+                    file_path=entry.file_path,
+                    qualname=entry.qualname,
+                    status=new_status,
+                    reason=new_reason,
+                    attempts=entry.attempts,
+                    timestamp=utc_now_iso(),
+                    branch=entry.branch,
+                )
+            )
+            updated += 1
+    return updated
 
 
 def load_state_file(path: Path) -> OptimizerState:

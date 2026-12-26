@@ -15,6 +15,8 @@ import pytest
 from optimizer.scanner import (
     ConfigError,
     OptimizerConfig,
+    find_matching_test_files,
+    is_allowed_new_test_path,
     is_allowed_target,
     is_protected_path,
     load_config,
@@ -98,10 +100,16 @@ class Calculator:
     _write(tmp_path / "tests/test_tested.py", "def test_placeholder(): pass\n")
 
     cfg = OptimizerConfig(target_dirs=("src",), test_dirs=("tests",), min_lines=3)
-    candidates = scan_candidates(tmp_path, cfg)
+    candidates = scan_candidates(tmp_path, cfg, require_test_file=True)
     qualnames = [c.qualname for c in candidates]
-    # inner() and __init__() are excluded; untested.py is excluded.
+    # inner() and __init__() are excluded; untested.py is excluded when require_test_file=True.
     assert qualnames == ["decorated_func", "Calculator.scale"]
+
+    # By default, scan_candidates ALSO includes untested files so test_writer can handle them.
+    all_candidates = scan_candidates(tmp_path, cfg)
+    assert [c.qualname for c in all_candidates] == ["decorated_func", "Calculator.scale", "lonely"]
+    assert all_candidates[2].test_files == ()
+    assert len(all_candidates[2].body_lines) >= 2
 
     first = candidates[0]
     assert first.source.startswith("@lru_cache")
@@ -110,10 +118,30 @@ class Calculator:
     assert candidates[1].indent == "    "
 
     # When the first function's hash is already processed, the next one is picked.
-    next_target = pick_next_target(tmp_path, cfg, processed_hashes={first.code_hash})
+    next_target = pick_next_target(
+        tmp_path, cfg, processed_hashes={first.code_hash}, require_test_file=True
+    )
     assert next_target is not None
     assert next_target.qualname == "Calculator.scale"
 
     # When all hashes are processed, returns None.
-    all_hashes = {c.code_hash for c in candidates}
+    all_hashes = {c.code_hash for c in all_candidates}
     assert pick_next_target(tmp_path, cfg, processed_hashes=all_hashes) is None
+
+
+def test_find_matching_test_files_recognizes_generated_names(tmp_path: Path) -> None:
+    src = _write(tmp_path / "src/pkg/utils.py", "def parse(): pass\n")
+    _write(tmp_path / "tests/test_utils_parse.py", "def test_p(): pass\n")
+    _write(tmp_path / "tests/test_pkg_utils_helper.py", "def test_h(): pass\n")
+    _write(tmp_path / "tests/test_unrelated.py", "def test_u(): pass\n")
+
+    matches = find_matching_test_files(src, tmp_path, ("tests",))
+    assert matches == ("tests/test_pkg_utils_helper.py", "tests/test_utils_parse.py")
+
+
+def test_is_allowed_new_test_path_guards_writes() -> None:
+    cfg = OptimizerConfig(target_dirs=("src",), test_dirs=("tests",))
+    assert is_allowed_new_test_path("tests/test_metrics_sum.py", cfg)
+    assert not is_allowed_new_test_path("src/test_metrics.py", cfg)
+    assert not is_allowed_new_test_path("tests/helper.py", cfg)
+    assert not is_allowed_new_test_path("../tests/test_escape.py", cfg)

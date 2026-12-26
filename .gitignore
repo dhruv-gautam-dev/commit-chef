@@ -32,6 +32,7 @@ dist/
 # commit-chef temporary CI handoff output
 .commit-chef-result.json
 .commit-chef-state.json
+.commit-chef-pr-statuses.json
 
 # OS / editor files
 .DS_Store

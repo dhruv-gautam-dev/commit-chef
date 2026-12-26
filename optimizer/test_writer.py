@@ -1,0 +1,398 @@
+"""Automated unit-test writer for untested Python functions.
+
+Purpose:
+    When ``scanner.py`` picks a function whose body lines are NOT executed by
+    existing tests (verified via ``pytest-cov``), this module asks the LLM to
+    write a standalone pytest file for ONLY that function and verifies it
+    passes cleanly 3 consecutive times before opening a test-only PR.
+
+How it works:
+    1. Builds a unique filename ``tests/test_<module>_<function>.py`` (with
+       class-method names and duplicate-module disambiguation).
+    2. Creates ONLY that brand-new file using exclusive open mode (``"x"``) —
+       source code and existing test files are NEVER modified or overwritten.
+    3. Validates AST syntax and presence of at least one ``test_*`` function.
+    4. Runs ``ruff check <new_test_file>`` in a sanitized environment.
+    5. Runs ``pytest`` on ``<new_test_file>`` **3 times** (with ``pytest-cov``
+       on run 1 proving the target function's body lines were executed), plus
+       one full-suite ``pytest`` run to catch any fixture/import collision.
+    6. Retries up to ``max_attempts`` (default 3). On any failure, deletes the
+       new test file immediately. After 3 failures, records ``test_failed``.
+
+Architecture role:
+    Called by ``main.py`` when the picked target function is untested.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from optimizer.llm import OptimizerLLM
+from optimizer.scanner import (
+    OptimizerConfig,
+    TargetFunction,
+    is_allowed_new_test_path,
+    normalize_rel_path,
+)
+from optimizer.state import StateEntry
+from optimizer.validator import (
+    ValidationResult,
+    check_syntax,
+    is_function_covered,
+    run_pytest,
+    run_pytest_with_coverage,
+    run_ruff,
+)
+
+
+class TestWriterError(RuntimeError):
+    """Raised when generated test code or its target path violates safety rules."""
+
+    __test__ = False
+
+
+@dataclass(frozen=True)
+class TestWriteOutcome:
+    """Result returned by ``run_test_writer`` for one untested target function."""
+
+    __test__ = False
+
+    ok: bool
+    test_file: str
+    reason: str
+    attempts: int
+    branch_name: str | None
+    state_entry: StateEntry
+
+
+def _slug_part(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+    return cleaned or "item"
+
+
+def _has_duplicate_module_stem(
+    repo_root: Path,
+    target: TargetFunction,
+    config: OptimizerConfig,
+) -> bool:
+    """Return ``True`` if multiple files in ``target_dirs`` share ``target``'s filename stem."""
+    target_stem = PurePosixPath(target.file_path).stem.lower()
+    stems: Counter[str] = Counter()
+    for rel_dir in config.target_dirs:
+        base = repo_root / rel_dir
+        if not base.is_dir():
+            continue
+        for py_file in base.rglob("*.py"):
+            if py_file.name == "__init__.py":
+                continue
+            stems[py_file.stem.lower()] += 1
+    return stems[target_stem] > 1
+
+
+def build_test_file_path(
+    target: TargetFunction,
+    repo_root: Path,
+    config: OptimizerConfig,
+) -> Path:
+    """Build a unique destination path ``<test_dir>/test_<module>_<function>.py``.
+
+    Handles:
+      - Class methods (``Class.method`` -> ``class_method``)
+      - Duplicate module stems across subpackages (prepends parent dir slug)
+      - Existing filename collisions (appends short hash suffix so existing
+        test files are never overwritten)
+    """
+    test_dir = normalize_rel_path(config.test_dirs[0]) if config.test_dirs else "tests"
+    posix_path = PurePosixPath(target.file_path)
+    module_part = _slug_part(posix_path.stem)
+    func_part = _slug_part(target.qualname.replace(".", "_"))
+
+    parts: list[str] = []
+    if _has_duplicate_module_stem(repo_root, target, config):
+        parent_name = posix_path.parent.name
+        if parent_name:
+            parts.append(_slug_part(parent_name))
+    parts.append(module_part)
+    parts.append(func_part)
+
+    base_name = f"test_{'_'.join(parts)}.py"
+    rel_candidate = normalize_rel_path(f"{test_dir}/{base_name}")
+    full_candidate = repo_root / rel_candidate
+
+    if full_candidate.exists():
+        # Never overwrite an existing test file; disambiguate with short hash.
+        rel_candidate = normalize_rel_path(
+            f"{test_dir}/test_{'_'.join(parts)}_{target.short_hash[:6]}.py"
+        )
+        full_candidate = repo_root / rel_candidate
+
+    if not is_allowed_new_test_path(rel_candidate, config):
+        raise TestWriterError(f"Generated test path is not allowed: {rel_candidate}")
+
+    resolved_root = repo_root.resolve()
+    try:
+        full_candidate.resolve().relative_to(resolved_root)
+    except ValueError as exc:
+        raise TestWriterError(
+            f"Generated test path escapes repository root: {rel_candidate}"
+        ) from exc
+
+    return full_candidate
+
+
+def infer_module_import(target: TargetFunction) -> str:
+    """Infer a Python import path from ``target.file_path``."""
+    posix = PurePosixPath(normalize_rel_path(target.file_path))
+    parts = list(posix.with_suffix("").parts)
+    if parts and parts[0] == "src":
+        parts = parts[1:]
+    return ".".join(parts)
+
+
+def validate_generated_test_ast(test_code: str) -> None:
+    """Ensure generated test code parses cleanly and defines at least one test."""
+    if not test_code or not test_code.strip():
+        raise TestWriterError("LLM returned empty test_code")
+    try:
+        tree = ast.parse(test_code)
+    except SyntaxError as exc:
+        raise TestWriterError(f"Generated test code has invalid Python syntax: {exc}") from exc
+
+    has_test = any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+        for node in ast.walk(tree)
+    )
+    if not has_test:
+        raise TestWriterError("Generated test code must define at least one test_* function")
+
+
+def write_new_test_file(path: Path, test_code: str) -> None:
+    """Create a brand-new test file exclusively (never overwriting existing files)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = test_code.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
+    try:
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(content)
+    except FileExistsError as exc:
+        raise TestWriterError(f"Refusing to overwrite existing file: {path}") from exc
+
+
+def delete_test_file(path: Path) -> None:
+    """Safely delete a generated test file if it exists."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def build_test_branch_name(target: TargetFunction) -> str:
+    """Create a safe, unique branch name for a test-only Pull Request."""
+    slug = re.sub(r"[^a-z0-9]+", "-", target.qualname.lower()).strip("-") or "function"
+    slug = slug[:40].rstrip("-")
+    branch = f"commit-chef/test-{slug}-{target.short_hash}"
+    if branch in {"main", "master"}:
+        raise ValueError(f"Generated unsafe branch name: {branch}")
+    return branch
+
+
+def build_test_pr_title(target: TargetFunction) -> str:
+    """Return a concise PR title and commit message for a test-only PR."""
+    return f"test: add tests for {target.qualname}"
+
+
+def build_test_pr_body(
+    target: TargetFunction,
+    test_rel_path: str,
+    reason: str,
+    attempts: int,
+) -> str:
+    """Return the Markdown PR body for a generated unit-test PR."""
+    return (
+        "## Summary\n\n"
+        f"{reason.strip()}\n\n"
+        "## Target\n\n"
+        f"- **Source file:** `{target.file_path}`\n"
+        f"- **Function:** `{target.qualname}`\n"
+        f"- **Hash:** `{target.short_hash}`\n"
+        f"- **New test file:** `{test_rel_path}`\n"
+        f"- **Attempts:** {attempts}\n\n"
+        "## Safety checks\n\n"
+        "- [x] No source code or existing test files were modified\n"
+        "- [x] New test file passed `ast.parse` and `ruff check` with a sanitized environment\n"
+        "- [x] New test file passed `pytest` 3 consecutive times on unchanged code\n"
+        "- [x] `pytest-cov` verified the target function's body lines were executed\n"
+        "- [x] Full `pytest` suite passed with no regressions\n\n"
+        "> Once this PR is merged, this function automatically becomes eligible for optimization.\n"
+    )
+
+
+def verify_written_tests(
+    repo_root: Path,
+    target: TargetFunction,
+    test_file: Path,
+    config: OptimizerConfig,
+    repeats: int = 3,
+) -> ValidationResult:
+    """Verify a newly generated test file (syntax, ruff, 3x pytest + coverage, full suite)."""
+    syntax_res = check_syntax(test_file)
+    if not syntax_res.ok:
+        return syntax_res
+
+    rel_test = normalize_rel_path(test_file.resolve().relative_to(repo_root.resolve()))
+    ruff_res = run_ruff(
+        repo_root=repo_root,
+        target_paths=[rel_test],
+        timeout_seconds=config.ruff_timeout_seconds,
+        max_error_chars=config.max_error_chars,
+    )
+    if not ruff_res.ok:
+        return ruff_res
+
+    # Run 1: verify tests collect, pass, and execute target's body lines via pytest-cov.
+    cov_parent = normalize_rel_path(PurePosixPath(target.file_path).parent) or "."
+    cov_res = run_pytest_with_coverage(
+        repo_root=repo_root,
+        cov_targets=[cov_parent],
+        test_paths=[rel_test],
+        allow_no_tests=False,
+        timeout_seconds=config.pytest_timeout_seconds,
+        max_error_chars=config.max_error_chars,
+    )
+    if not cov_res.validation.ok:
+        return cov_res.validation
+    if not is_function_covered(target, cov_res.executed_lines, repo_root):
+        return ValidationResult(
+            ok=False,
+            stage="pytest",
+            error=(
+                f"Generated tests passed but did NOT execute any body lines of "
+                f"{target.file_path}::{target.qualname}."
+            ),
+        )
+
+    # Runs 2..repeats: prove deterministic passing on unchanged code.
+    for run_idx in range(2, repeats + 1):
+        repeat_res = run_pytest(
+            repo_root=repo_root,
+            test_paths=[rel_test],
+            allow_no_tests=False,
+            timeout_seconds=config.pytest_timeout_seconds,
+            max_error_chars=config.max_error_chars,
+        )
+        if not repeat_res.ok:
+            return ValidationResult(
+                ok=False,
+                stage="pytest",
+                error=f"Repeat run {run_idx}/{repeats} failed:\n{repeat_res.error}",
+            )
+
+    # Final safety check: full test suite has no import/fixture collisions.
+    return run_pytest(
+        repo_root=repo_root,
+        allow_no_tests=False,
+        timeout_seconds=config.pytest_timeout_seconds,
+        max_error_chars=config.max_error_chars,
+    )
+
+
+def run_test_writer(
+    repo_root: Path,
+    target: TargetFunction,
+    config: OptimizerConfig,
+    llm_client: OptimizerLLM,
+    dry_run: bool = False,
+    max_attempts: int | None = None,
+) -> TestWriteOutcome:
+    """Attempt up to ``max_attempts`` times to write verified unit tests for ``target``.
+
+    Always deletes the generated file on failure or in ``--dry-run`` mode.
+    """
+    attempts_limit = max_attempts if max_attempts is not None else config.max_attempts
+    write_tests_fn = getattr(llm_client, "write_tests", None)
+    if write_tests_fn is None:
+        entry = StateEntry(
+            code_hash=target.code_hash,
+            file_path=target.file_path,
+            qualname=target.qualname,
+            status="test_failed",
+            reason="LLM client does not support test generation.",
+            attempts=0,
+        )
+        return TestWriteOutcome(
+            ok=False,
+            test_file="",
+            reason=entry.reason,
+            attempts=0,
+            branch_name=None,
+            state_entry=entry,
+        )
+
+    test_path = build_test_file_path(target, repo_root, config)
+    rel_test_path = normalize_rel_path(test_path.relative_to(repo_root))
+    module_import = infer_module_import(target)
+    last_error: str | None = None
+    attempts_used = 0
+
+    for attempt in range(1, attempts_limit + 1):
+        attempts_used = attempt
+        llm_res = write_tests_fn(target, module_import, last_error=last_error)
+
+        try:
+            validate_generated_test_ast(llm_res.test_code)
+            write_new_test_file(test_path, llm_res.test_code)
+        except TestWriterError as exc:
+            delete_test_file(test_path)
+            last_error = f"Test generation error: {exc}"
+            continue
+
+        validation = verify_written_tests(repo_root, target, test_path, config, repeats=3)
+        if not validation.ok:
+            delete_test_file(test_path)
+            last_error = f"{validation.stage} failed:\n{validation.error}"
+            continue
+
+        branch_name = build_test_branch_name(target)
+        if dry_run:
+            # Keep developer's working tree completely clean during --dry-run.
+            delete_test_file(test_path)
+
+        entry = StateEntry(
+            code_hash=target.code_hash,
+            file_path=target.file_path,
+            qualname=target.qualname,
+            status="test_pr_open",
+            reason=llm_res.reason,
+            attempts=attempt,
+            branch=None if dry_run else branch_name,
+        )
+        return TestWriteOutcome(
+            ok=True,
+            test_file=rel_test_path,
+            reason=llm_res.reason,
+            attempts=attempt,
+            branch_name=branch_name,
+            state_entry=entry,
+        )
+
+    delete_test_file(test_path)
+    failure_reason = last_error or "All test-writer attempts failed."
+    entry = StateEntry(
+        code_hash=target.code_hash,
+        file_path=target.file_path,
+        qualname=target.qualname,
+        status="test_failed",
+        reason=failure_reason,
+        attempts=attempts_used,
+    )
+    return TestWriteOutcome(
+        ok=False,
+        test_file=rel_test_path,
+        reason=failure_reason,
+        attempts=attempts_used,
+        branch_name=None,
+        state_entry=entry,
+    )

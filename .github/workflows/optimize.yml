@@ -124,6 +124,63 @@ jobs:
           git -c "http.https://github.com/.extraheader=${auth_header}" \
             fetch --no-tags origin "+refs/heads/optimizer-state:refs/remotes/origin/optimizer-state" || true
 
+          # Reconcile pending test_pr_open entries without exposing GH_TOKEN to Python optimizer.
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          repo = os.environ["REPO"]
+          raw = subprocess.run(
+              ["git", "show", "origin/optimizer-state:state.json"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          statuses = {}
+          if raw.returncode == 0 and raw.stdout.strip():
+              data = json.loads(raw.stdout)
+              for code_hash, entry in data.get("entries", {}).items():
+                  if entry.get("status") != "test_pr_open" or not entry.get("branch"):
+                      continue
+                  branch = entry["branch"]
+                  pr_query = subprocess.run(
+                      [
+                          "gh",
+                          "pr",
+                          "list",
+                          "--repo",
+                          repo,
+                          "--state",
+                          "all",
+                          "--head",
+                          branch,
+                          "--json",
+                          "state,mergedAt",
+                      ],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if pr_query.returncode != 0 or not pr_query.stdout.strip():
+                      continue
+                  prs = json.loads(pr_query.stdout)
+                  if not prs:
+                      continue
+                  if any(pr.get("mergedAt") for pr in prs):
+                      statuses[code_hash] = "merged"
+                  elif all(str(pr.get("state", "")).upper() == "CLOSED" for pr in prs):
+                      statuses[code_hash] = "closed"
+                  else:
+                      statuses[code_hash] = "open"
+
+          Path(".commit-chef-pr-statuses.json").write_text(
+              json.dumps(statuses, indent=2) + "\n", encoding="utf-8"
+          )
+          print(f"Reconciled pending test PRs: {len(statuses)}")
+          PY
+
       - name: Checkout commit-chef tool temporarily
         if: steps.preflight.outputs.skip != 'true'
         uses: actions/checkout@v4
@@ -183,6 +240,7 @@ jobs:
           args=(
             --repo-root .
             --config "$CONFIG_PATH"
+            --pr-statuses-file .commit-chef-pr-statuses.json
             --result-file .commit-chef-result.json
             --state-file .commit-chef-state.json
           )
@@ -218,10 +276,6 @@ jobs:
           PY
 
           status="$(cat .cc-status.txt)"
-          if [ "$status" = "no_targets" ] || [ "$status" = "baseline_failed" ]; then
-            echo "Status is '$status'; nothing to publish."
-            exit 0
-          fi
 
           # Configure ephemeral Git auth scoped to this single shell session.
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
@@ -233,8 +287,8 @@ jobs:
           export GIT_CONFIG_KEY_2="user.email"
           export GIT_CONFIG_VALUE_2="commit-chef[bot]@users.noreply.github.com"
 
-          # 1. If optimized or documented, create a branch, commit ONLY the target file, and open PR.
-          if [ "$status" = "optimized" ] || [ "$status" = "documented" ]; then
+          # 1. If optimized, documented, or test_pr_open, push branch & open PR for that single file.
+          if [ "$status" = "optimized" ] || [ "$status" = "documented" ] || [ "$status" = "test_pr_open" ]; then
             target_file="$(cat .cc-file.txt)"
             branch_name="$(cat .cc-branch.txt)"
             pr_title="$(cat .cc-title.txt)"
@@ -287,4 +341,4 @@ jobs:
           fi
 
           rm -f .cc-status.txt .cc-file.txt .cc-branch.txt .cc-title.txt .cc-body.md \
-            .commit-chef-result.json .commit-chef-state.json
+            .commit-chef-result.json .commit-chef-state.json .commit-chef-pr-statuses.json

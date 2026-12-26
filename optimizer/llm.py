@@ -65,6 +65,22 @@ Rules you MUST follow:
 6. Never guess or request secrets, credentials, or `.env` files.
 """
 
+TEST_WRITER_SYSTEM_PROMPT = """You are commit-chef, a careful Python unit-test author.
+You receive ONE Python function and its import path (and optionally the error from a previous
+attempt). Write a single standalone pytest file testing ONLY that function.
+
+Rules you MUST follow:
+1. Cover normal cases, edge cases (empty inputs, boundaries, None/zero/negatives), and error
+   cases (`pytest.raises(...)` where applicable).
+2. Mock ALL network, HTTP, database, LLM, and external API calls using `unittest.mock` or
+   `monkeypatch` (pytest runs with NO API keys, NO tokens, and NO live network access).
+3. Test ONLY the given function (do not edit or propose changes to source code or other tests).
+4. Make sure the tests actually CALL and execute the target function's body lines.
+5. Output valid, clean Python code formatted for Ruff (line length <= 100, sorted imports,
+   `from __future__ import annotations`, no unused imports or variables).
+6. Never include secrets, credentials, or `.env` references.
+"""
+
 
 class LLMConfigError(RuntimeError):
     """Raised when required OpenAI environment variables are missing."""
@@ -87,6 +103,19 @@ class OptimizationResult(BaseModel):
     )
     reason: str = Field(
         description="Short, clear explanation of the optimization or why no change is needed."
+    )
+
+
+class TestGenerationResult(BaseModel):
+    """Structured output returned by the LLM when generating unit tests."""
+
+    __test__ = False
+
+    test_code: str = Field(
+        description="Complete standalone pytest file contents testing only the target function."
+    )
+    reason: str = Field(
+        description="Short summary of the normal, edge, and error cases covered."
     )
 
 
@@ -117,6 +146,35 @@ def build_user_prompt(target: TargetFunction, last_error: str | None = None) -> 
                     "Your previous attempt failed validation with this error. "
                     "Fix it or return changed=false:"
                 ),
+                "```text",
+                last_error.strip(),
+                "```",
+            ]
+        )
+    return "\n".join(parts)
+
+
+def build_test_writer_prompt(
+    target: TargetFunction,
+    module_import: str,
+    last_error: str | None = None,
+) -> str:
+    """Build a minimal, secret-free prompt for generating unit tests for one function."""
+    parts = [
+        f"Source file: {target.file_path}",
+        f"Module import path: {module_import}",
+        f"Target function: {target.qualname}",
+        "",
+        "Function source to test (cover normal, edge, and error cases; mock network/DB calls):",
+        "```python",
+        target.source.rstrip(),
+        "```",
+    ]
+    if last_error:
+        parts.extend(
+            [
+                "",
+                "Your previous generated test file failed verification with this error. Fix it:",
                 "```text",
                 last_error.strip(),
                 "```",
@@ -181,7 +239,12 @@ class OpenAIOptimizerClient:
         else:
             self._client = OpenAI(api_key=api_key)
 
-    def _request_structured(self, system_prompt: str, user_prompt: str) -> OptimizationResult:
+    def _request_structured(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_format: type[BaseModel] = OptimizationResult,
+    ) -> Any:
         try:
             response = self._client.chat.completions.parse(
                 model=self.model,
@@ -189,7 +252,7 @@ class OpenAIOptimizerClient:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                response_format=OptimizationResult,
+                response_format=response_format,
                 temperature=0.2,
             )
         except APIStatusError as exc:
@@ -204,19 +267,31 @@ class OpenAIOptimizerClient:
         parsed = getattr(message, "parsed", None)
         if parsed is None:
             raise LLMResponseError("LLM returned no parsed structured output")
-        if isinstance(parsed, OptimizationResult):
+        if isinstance(parsed, response_format):
             return parsed
-        return OptimizationResult.model_validate(parsed)
+        return response_format.model_validate(parsed)
 
     def optimize(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
         """Call OpenAI Structured Outputs and return an ``OptimizationResult``."""
         user_prompt = build_user_prompt(target, last_error=last_error)
-        return self._request_structured(SYSTEM_PROMPT, user_prompt)
+        return self._request_structured(SYSTEM_PROMPT, user_prompt, OptimizationResult)
 
     def comment(self, target: TargetFunction, last_error: str | None = None) -> OptimizationResult:
         """Ask the LLM to add docstrings/inline comments without changing code logic."""
         user_prompt = build_user_prompt(target, last_error=last_error)
-        return self._request_structured(COMMENT_SYSTEM_PROMPT, user_prompt)
+        return self._request_structured(COMMENT_SYSTEM_PROMPT, user_prompt, OptimizationResult)
+
+    def write_tests(
+        self,
+        target: TargetFunction,
+        module_import: str,
+        last_error: str | None = None,
+    ) -> TestGenerationResult:
+        """Ask the LLM to generate standalone offline pytest tests for ``target``."""
+        user_prompt = build_test_writer_prompt(target, module_import, last_error=last_error)
+        return self._request_structured(
+            TEST_WRITER_SYSTEM_PROMPT, user_prompt, TestGenerationResult
+        )
 
 
 class FakeLLMClient:
@@ -258,4 +333,21 @@ class FakeLLMClient:
             updated_code="",
             changed=False,
             reason=f"[dry-run] No comment fallback proposed for {target.qualname}.",
+        )
+
+    def write_tests(
+        self,
+        target: TargetFunction,
+        module_import: str,
+        last_error: str | None = None,
+    ) -> TestGenerationResult:
+        """Return a deterministic offline test skeleton for ``--dry-run``."""
+        return TestGenerationResult(
+            test_code=(
+                "from __future__ import annotations\n\n"
+                f"import {module_import} as target_mod\n\n\n"
+                f"def test_{target.name}_is_callable() -> None:\n"
+                f"    assert hasattr(target_mod, {target.name.split('.')[0]!r})\n"
+            ),
+            reason=f"[dry-run] Generated placeholder unit test for {target.qualname}.",
         )

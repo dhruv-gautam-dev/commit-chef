@@ -19,8 +19,10 @@ from optimizer.state import (
     StateError,
     commit_state_to_branch,
     compute_function_hash,
+    load_pr_statuses_file,
     load_state_file,
     load_state_from_git,
+    reconcile_test_pr_states,
     write_state_file,
 )
 
@@ -138,3 +140,71 @@ def test_commit_state_refuses_main_branch(tmp_path: Path) -> None:
     repo = _init_temp_repo(tmp_path)
     with pytest.raises(StateError, match="protected branch"):
         commit_state_to_branch(repo, OptimizerState(), branch="main")
+
+
+def test_test_pr_lifecycle_and_reconciliation(tmp_path: Path) -> None:
+    state = OptimizerState()
+    state.record(
+        StateEntry(
+            code_hash="h_open",
+            file_path="src/a.py",
+            qualname="fn_open",
+            status="test_pr_open",
+            reason="pending",
+            attempts=1,
+            branch="commit-chef/test-fn-open-h_open",
+        )
+    )
+    state.record(
+        StateEntry(
+            code_hash="h_merged",
+            file_path="src/a.py",
+            qualname="fn_merged",
+            status="test_pr_open",
+            reason="pending",
+            attempts=1,
+            branch="commit-chef/test-fn-merged-h_merged",
+        )
+    )
+    state.record(
+        StateEntry(
+            code_hash="h_closed",
+            file_path="src/a.py",
+            qualname="fn_closed",
+            status="test_pr_open",
+            reason="pending",
+            attempts=1,
+            branch="commit-chef/test-fn-closed-h_closed",
+        )
+    )
+    state.record(
+        StateEntry(
+            code_hash="h_fail",
+            file_path="src/a.py",
+            qualname="fn_fail",
+            status="test_failed",
+            reason="failed 3x",
+            attempts=3,
+        )
+    )
+
+    pr_file = tmp_path / "pr_statuses.json"
+    pr_file.write_text(
+        '{"h_open": "open", "h_merged": "merged", "h_closed": "closed"}',
+        encoding="utf-8",
+    )
+    statuses = load_pr_statuses_file(pr_file)
+    changed = reconcile_test_pr_states(state, statuses)
+    assert changed == 2
+
+    assert state.entries["h_open"].status == "test_pr_open"
+    assert state.entries["h_merged"].status == "test_merged"
+    assert state.entries["h_closed"].status == "test_pr_closed"
+
+    # test_merged becomes eligible again even with the exact same code hash.
+    assert state.is_processed("h_open")
+    assert state.is_processed("h_closed")
+    assert state.is_processed("h_fail")
+    assert not state.is_processed("h_merged")
+    assert "h_merged" not in state.processed_hashes()
+

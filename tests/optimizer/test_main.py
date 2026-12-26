@@ -13,11 +13,12 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from optimizer.llm import OptimizationResult
+from optimizer.llm import OptimizationResult, TestGenerationResult
 from optimizer.main import build_branch_name, build_pr_title, run_optimizer
 from optimizer.scanner import OptimizerConfig, TargetFunction
-from optimizer.state import OptimizerState
-from optimizer.validator import ValidationResult
+from optimizer.state import OptimizerState, StateEntry
+from optimizer.test_writer import TestWriteOutcome
+from optimizer.validator import CoverageResult, ValidationResult, _normalize_cov_path
 
 
 class _ScriptedLLM:
@@ -71,6 +72,13 @@ def test_build_branch_name_is_safe_and_descriptive(tmp_path: Path) -> None:
     assert build_pr_title(target) == "perf: optimize Math.add_one"
 
 
+def _covered_baseline(src: Path, lines: set[int]) -> CoverageResult:
+    return CoverageResult(
+        validation=ValidationResult(True, "ok"),
+        executed_lines={_normalize_cov_path(src): lines},
+    )
+
+
 def test_run_stops_when_baseline_fails(tmp_path: Path) -> None:
     src = _setup_repo(tmp_path)
     original = src.read_text(encoding="utf-8")
@@ -78,8 +86,8 @@ def test_run_stops_when_baseline_fails(tmp_path: Path) -> None:
     llm = _ScriptedLLM([])
 
     with patch(
-        "optimizer.main.run_baseline",
-        return_value=ValidationResult(False, "pytest", "boom"),
+        "optimizer.main.run_baseline_with_coverage",
+        return_value=CoverageResult(ValidationResult(False, "pytest", "boom"), {}),
     ):
         result = run_optimizer(tmp_path, cfg, llm, state=OptimizerState())
 
@@ -97,7 +105,10 @@ def test_run_records_no_change_without_editing(tmp_path: Path) -> None:
         [OptimizationResult(updated_code="", changed=False, reason="Already optimal.")]
     )
 
-    with patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")):
+    with patch(
+        "optimizer.main.run_baseline_with_coverage",
+        return_value=_covered_baseline(src, {2, 3, 4}),
+    ):
         result = run_optimizer(tmp_path, cfg, llm, state=state)
 
     assert result.status == "no_change"
@@ -132,7 +143,10 @@ def test_run_retries_with_error_feedback_and_succeeds(tmp_path: Path) -> None:
     state_file = tmp_path / "out" / "state.json"
 
     with (
-        patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")),
+        patch(
+            "optimizer.main.run_baseline_with_coverage",
+            return_value=_covered_baseline(src, {2, 3, 4}),
+        ),
         patch("optimizer.main.validate_change", side_effect=validations),
     ):
         result = run_optimizer(
@@ -173,7 +187,10 @@ def test_run_records_failed_after_max_attempts_and_restores_file(tmp_path: Path)
     )
 
     with (
-        patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")),
+        patch(
+            "optimizer.main.run_baseline_with_coverage",
+            return_value=_covered_baseline(src, {2, 3, 4}),
+        ),
         patch(
             "optimizer.main.validate_change",
             return_value=ValidationResult(False, "pytest", "still broken"),
@@ -204,7 +221,10 @@ def test_dry_run_restores_file_even_on_success(tmp_path: Path) -> None:
     state_file = tmp_path / "state.json"
 
     with (
-        patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")),
+        patch(
+            "optimizer.main.run_baseline_with_coverage",
+            return_value=_covered_baseline(src, {2, 3, 4}),
+        ),
         patch("optimizer.main.validate_change", return_value=ValidationResult(True, "ok")),
     ):
         result = run_optimizer(
@@ -267,7 +287,10 @@ def test_run_advances_after_no_change_and_stops_after_first_optimization(tmp_pat
     )
 
     with (
-        patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")),
+        patch(
+            "optimizer.main.run_baseline_with_coverage",
+            return_value=_covered_baseline(tmp_path / "src/math_ops.py", {2, 3, 6, 7, 10, 11}),
+        ),
         patch("optimizer.main.validate_change", return_value=ValidationResult(True, "ok")),
     ):
         result = run_optimizer(tmp_path, cfg, llm, state=state, state_file=state_file)
@@ -305,7 +328,10 @@ def test_run_advances_after_failed_and_respects_max_functions_cap(tmp_path: Path
     )
 
     with (
-        patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")),
+        patch(
+            "optimizer.main.run_baseline_with_coverage",
+            return_value=_covered_baseline(src, {2, 3, 6, 7, 10, 11}),
+        ),
         patch(
             "optimizer.main.validate_change",
             return_value=ValidationResult(False, "pytest", "AssertionError"),
@@ -388,7 +414,10 @@ def test_comment_fallback_runs_when_no_optimization_pr_generated(tmp_path: Path)
     )
 
     with (
-        patch("optimizer.main.run_baseline", return_value=ValidationResult(True, "ok")),
+        patch(
+            "optimizer.main.run_baseline_with_coverage",
+            return_value=_covered_baseline(src, {2, 3, 4, 7, 8, 9, 10}),
+        ),
         patch("optimizer.main.validate_change", return_value=ValidationResult(True, "ok")),
     ):
         result = run_optimizer(tmp_path, cfg, llm, state=state)
@@ -400,4 +429,96 @@ def test_comment_fallback_runs_when_no_optimization_pr_generated(tmp_path: Path)
     assert result.branch_name.startswith("commit-chef/docs-longer-fn-")
     assert state.entries[result.code_hash].status == "documented"  # type: ignore[index]
     assert '"""Transform ``x`` via linear scaling steps."""' in src.read_text(encoding="utf-8")
+
+
+def test_untested_function_triggers_test_writer_only_not_optimize(tmp_path: Path) -> None:
+    src = _setup_repo(tmp_path)
+    cfg = OptimizerConfig(target_dirs=("src",), test_dirs=("tests",), min_lines=3)
+    state = OptimizerState()
+    llm = _ScriptedLLM([])  # optimize() must NOT be called!
+
+    fake_outcome = TestWriteOutcome(
+        ok=True,
+        test_file="tests/test_calc_add_one.py",
+        reason="Covered normal, edge, and error cases.",
+        attempts=1,
+        branch_name="commit-chef/test-add-one-12345678",
+        state_entry=StateEntry(
+            code_hash="placeholder",
+            file_path="src/calc.py",
+            qualname="add_one",
+            status="test_pr_open",
+            reason="Covered normal, edge, and error cases.",
+            attempts=1,
+            branch="commit-chef/test-add-one-12345678",
+        ),
+    )
+
+    with (
+        patch(
+            "optimizer.main.run_baseline_with_coverage",
+            return_value=CoverageResult(ValidationResult(True, "ok"), {}),
+        ),
+        patch("optimizer.main.run_test_writer", return_value=fake_outcome) as mock_writer,
+    ):
+        result = run_optimizer(tmp_path, cfg, llm, dry_run=True, state=state)
+
+    mock_writer.assert_called_once()
+    assert result.status == "test_pr_open"
+    assert result.dry_run is True
+    assert result.file_path == "tests/test_calc_add_one.py"
+    assert result.pr_title == "test: add tests for add_one"
+    assert src.read_text(encoding="utf-8").startswith("def add_one")
+
+
+def test_merged_test_pr_unlocks_optimization_with_same_hash(tmp_path: Path) -> None:
+    src = _setup_repo(tmp_path)
+    cfg = OptimizerConfig(target_dirs=("src",), test_dirs=("tests",), min_lines=3)
+
+    from optimizer.scanner import pick_next_target
+
+    target = pick_next_target(tmp_path, cfg)
+    assert target is not None
+
+    state = OptimizerState()
+    state.record(
+        StateEntry(
+            code_hash=target.code_hash,
+            file_path=target.file_path,
+            qualname=target.qualname,
+            status="test_pr_open",
+            reason="waiting for merge",
+            attempts=1,
+            branch="commit-chef/test-add-one-deadbeef",
+        )
+    )
+    llm = _ScriptedLLM(
+        [
+            OptimizationResult(
+                updated_code="def add_one(x: int) -> int:\n    return x + 1\n",
+                changed=True,
+                reason="Simplified return after test PR merged.",
+            )
+        ]
+    )
+
+    # Even with identical code_hash, pr_statuses={"<hash>": "merged"} unlocks optimization!
+    with (
+        patch(
+            "optimizer.main.run_baseline_with_coverage",
+            return_value=_covered_baseline(src, {2, 3, 4}),
+        ),
+        patch("optimizer.main.validate_change", return_value=ValidationResult(True, "ok")),
+    ):
+        result = run_optimizer(
+            tmp_path,
+            cfg,
+            llm,
+            state=state,
+            pr_statuses={target.code_hash: "merged"},
+        )
+
+    assert result.status == "optimized"
+    assert result.code_hash == target.code_hash
+    assert isinstance(TestGenerationResult(test_code="x", reason="y"), TestGenerationResult)
 

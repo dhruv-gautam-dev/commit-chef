@@ -23,15 +23,17 @@ Architecture role:
 from __future__ import annotations
 
 import ast
+import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from optimizer.scanner import OptimizerConfig
+from optimizer.scanner import OptimizerConfig, TargetFunction
 
 ValidationStage = Literal["ok", "syntax", "ruff", "pytest"]
 
@@ -83,17 +85,36 @@ class ValidationResult:
     error: str = ""
 
 
-def build_sanitized_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+@dataclass(frozen=True)
+class CoverageResult:
+    """Outcome of a pytest run with ``pytest-cov`` line coverage data."""
+
+    validation: ValidationResult
+    executed_lines: dict[str, set[int]]
+
+
+def _normalize_cov_path(path: str | Path) -> str:
+    """Normalize a file path for cross-platform coverage dictionary lookups."""
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def build_sanitized_env(
+    base_env: Mapping[str, str] | None = None,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Return a copy of the environment containing only safe OS/Python vars.
 
     Uses a strict allowlist (rather than a denylist) so no API keys, GitHub
     tokens, or unexpected secrets can ever leak into ``ruff`` or ``pytest``.
+    ``extra_env`` is reserved for non-secret temp paths such as ``COVERAGE_FILE``.
     """
     source = os.environ if base_env is None else base_env
     sanitized: dict[str, str] = {}
     for key, value in source.items():
         if key.upper() in _SAFE_ENV_KEYS:
             sanitized[key] = value
+    if extra_env:
+        sanitized.update(extra_env)
     # Force deterministic UTF-8 output across Windows consoles and Linux runners.
     sanitized.setdefault("PYTHONUTF8", "1")
     sanitized.setdefault("PYTHONIOENCODING", "utf-8")
@@ -123,8 +144,10 @@ def _run_tool(
     repo_root: Path,
     timeout_seconds: int,
     max_error_chars: int,
+    ok_returncodes: tuple[int, ...] = (0,),
+    extra_env: Mapping[str, str] | None = None,
 ) -> ValidationResult:
-    env = build_sanitized_env()
+    env = build_sanitized_env(extra_env=extra_env)
     try:
         completed = subprocess.run(
             command,
@@ -146,7 +169,7 @@ def _run_tool(
     except OSError as exc:
         return ValidationResult(ok=False, stage=stage, error=f"Failed to run {stage}: {exc}")
 
-    if completed.returncode != 0:
+    if completed.returncode not in ok_returncodes:
         combined = "\n".join(part for part in (completed.stdout, completed.stderr) if part.strip())
         raw_error = combined or f"{stage} exited with code {completed.returncode}"
         message = _truncate_output(raw_error, max_error_chars)
@@ -175,22 +198,114 @@ def run_ruff(
 
 def run_pytest(
     repo_root: Path,
+    test_paths: list[str] | None = None,
+    allow_no_tests: bool = False,
     timeout_seconds: int = 300,
     max_error_chars: int = 4000,
 ) -> ValidationResult:
-    """Run ``pytest`` in a secret-free subprocess environment."""
+    """Run ``pytest`` in a secret-free subprocess environment.
+
+    When ``allow_no_tests=True``, pytest exit code ``5`` (no tests collected)
+    is treated as OK — used at baseline so repos with no tests yet can let
+    ``test_writer.py`` generate their first test file.
+    """
     cmd = [sys.executable, "-m", "pytest"]
+    if test_paths:
+        cmd.extend(test_paths)
+    ok_codes = (0, 5) if allow_no_tests else (0,)
     return _run_tool(
         command=cmd,
         stage="pytest",
         repo_root=repo_root,
         timeout_seconds=timeout_seconds,
         max_error_chars=max_error_chars,
+        ok_returncodes=ok_codes,
     )
 
 
+def _parse_coverage_json(json_path: Path, repo_root: Path) -> dict[str, set[int]]:
+    """Parse a ``coverage.py`` JSON report into normalized path -> executed lines."""
+    if not json_path.exists():
+        return {}
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    files_data = payload.get("files", {})
+    if not isinstance(files_data, dict):
+        return {}
+
+    result: dict[str, set[int]] = {}
+    for raw_path, info in files_data.items():
+        if not isinstance(info, dict):
+            continue
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = repo_root / candidate
+        norm = _normalize_cov_path(candidate)
+        executed = info.get("executed_lines", [])
+        if isinstance(executed, list):
+            result[norm] = {int(ln) for ln in executed if isinstance(ln, int)}
+    return result
+
+
+def run_pytest_with_coverage(
+    repo_root: Path,
+    cov_targets: list[str],
+    test_paths: list[str] | None = None,
+    allow_no_tests: bool = False,
+    timeout_seconds: int = 300,
+    max_error_chars: int = 4000,
+) -> CoverageResult:
+    """Run ``pytest`` with ``pytest-cov`` in a sanitized env and return line coverage.
+
+    All coverage artifacts (``.coverage`` and ``coverage.json``) are written
+    inside a temporary directory so the repository working tree stays clean.
+    """
+    with tempfile.TemporaryDirectory(prefix="commit-chef-cov-") as temp_dir:
+        cov_data_file = Path(temp_dir) / ".coverage"
+        cov_json_file = Path(temp_dir) / "coverage.json"
+
+        cmd = [sys.executable, "-m", "pytest"]
+        for cov_target in cov_targets:
+            cmd.append(f"--cov={cov_target}")
+        cmd.append(f"--cov-report=json:{cov_json_file}")
+        if test_paths:
+            cmd.extend(test_paths)
+
+        ok_codes = (0, 5) if allow_no_tests else (0,)
+        validation = _run_tool(
+            command=cmd,
+            stage="pytest",
+            repo_root=repo_root,
+            timeout_seconds=timeout_seconds,
+            max_error_chars=max_error_chars,
+            ok_returncodes=ok_codes,
+            extra_env={"COVERAGE_FILE": str(cov_data_file)},
+        )
+        if not validation.ok:
+            return CoverageResult(validation=validation, executed_lines={})
+
+        executed = _parse_coverage_json(cov_json_file, repo_root)
+        return CoverageResult(validation=validation, executed_lines=executed)
+
+
+def is_function_covered(
+    target: TargetFunction,
+    executed_lines: Mapping[str, set[int]],
+    repo_root: Path,
+) -> bool:
+    """Return ``True`` iff at least one executable body line of ``target`` ran."""
+    if not target.body_lines:
+        return False
+    norm_path = _normalize_cov_path(repo_root / target.file_path)
+    file_lines = executed_lines.get(norm_path, set())
+    return bool(set(target.body_lines) & file_lines)
+
+
 def run_baseline(repo_root: Path, config: OptimizerConfig) -> ValidationResult:
-    """Run baseline Ruff and Pytest checks before modifying any code."""
+    """Run baseline Ruff and Pytest checks (exit code 5 allowed at baseline)."""
     ruff_res = run_ruff(
         repo_root=repo_root,
         target_paths=None,
@@ -202,6 +317,35 @@ def run_baseline(repo_root: Path, config: OptimizerConfig) -> ValidationResult:
 
     return run_pytest(
         repo_root=repo_root,
+        allow_no_tests=True,
+        timeout_seconds=config.pytest_timeout_seconds,
+        max_error_chars=config.max_error_chars,
+    )
+
+
+def run_baseline_with_coverage(repo_root: Path, config: OptimizerConfig) -> CoverageResult:
+    """Run baseline Ruff + Pytest with coverage over ``target_dirs`` in one pass.
+
+    Treats pytest exit code ``5`` (no tests collected) as OK with zero coverage
+    so untested functions are routed cleanly to ``test_writer.py``.
+    """
+    ruff_res = run_ruff(
+        repo_root=repo_root,
+        target_paths=None,
+        timeout_seconds=config.ruff_timeout_seconds,
+        max_error_chars=config.max_error_chars,
+    )
+    if not ruff_res.ok:
+        return CoverageResult(validation=ruff_res, executed_lines={})
+
+    cov_targets = [str(d) for d in config.target_dirs if (repo_root / d).is_dir()]
+    if not cov_targets:
+        cov_targets = ["."]
+
+    return run_pytest_with_coverage(
+        repo_root=repo_root,
+        cov_targets=cov_targets,
+        allow_no_tests=True,
         timeout_seconds=config.pytest_timeout_seconds,
         max_error_chars=config.max_error_chars,
     )

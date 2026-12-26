@@ -12,10 +12,12 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-from optimizer.scanner import OptimizerConfig
+from optimizer.scanner import OptimizerConfig, TargetFunction
 from optimizer.validator import (
+    _normalize_cov_path,
     build_sanitized_env,
     check_syntax,
+    is_function_covered,
     run_baseline,
     run_pytest,
     validate_change,
@@ -105,3 +107,41 @@ def test_validate_change_stops_before_subprocess_on_syntax_error(tmp_path: Path)
     assert not res.ok
     assert res.stage == "syntax"
     mock_run.assert_not_called()
+
+
+def test_run_pytest_exit_code_5_handling(tmp_path: Path) -> None:
+    with patch("optimizer.validator.subprocess.run") as mock_run:
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["pytest"], returncode=5, stdout="no tests ran", stderr=""
+        )
+        assert run_pytest(tmp_path, allow_no_tests=True).ok
+        failed = run_pytest(tmp_path, allow_no_tests=False)
+        assert not failed.ok
+        assert failed.stage == "pytest"
+
+
+def test_is_function_covered_checks_executable_body_lines(tmp_path: Path) -> None:
+    src = tmp_path / "src" / "mod.py"
+    src.parent.mkdir(parents=True)
+    src.write_text("def f():\n    pass\n", encoding="utf-8")
+    target = TargetFunction(
+        file_path="src/mod.py",
+        name="f",
+        qualname="f",
+        start_line=1,
+        decorator_start_line=1,
+        end_line=4,
+        indent="",
+        source="",
+        body_lines=(3, 4),
+        body_source="",
+        code_hash="abc",
+        is_async=False,
+        signature_dump="",
+        test_files=(),
+    )
+    norm = _normalize_cov_path(src)
+    # Executing only def/docstring lines (1, 2) does NOT count as covered.
+    assert not is_function_covered(target, {norm: {1, 2}}, tmp_path)
+    # Executing body line 3 counts as covered.
+    assert is_function_covered(target, {norm: {3}}, tmp_path)

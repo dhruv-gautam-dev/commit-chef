@@ -44,16 +44,25 @@ from optimizer.scanner import OptimizerConfig, TargetFunction, load_config, pick
 from optimizer.state import (
     OptimizerState,
     StateEntry,
+    load_pr_statuses_file,
     load_state_from_git,
+    reconcile_test_pr_states,
     write_state_file,
 )
-from optimizer.validator import run_baseline, validate_change
+from optimizer.test_writer import build_test_pr_body, build_test_pr_title, run_test_writer
+from optimizer.validator import (
+    is_function_covered,
+    run_baseline_with_coverage,
+    validate_change,
+)
 
 RunStatus = Literal[
     "optimized",
     "documented",
     "no_change",
     "failed",
+    "test_pr_open",
+    "test_failed",
     "no_targets",
     "baseline_failed",
 ]
@@ -349,14 +358,18 @@ def run_optimizer(
     max_attempts: int | None = None,
     max_functions: int | None = None,
     state: OptimizerState | None = None,
+    pr_statuses: dict[str, str] | None = None,
     result_file: Path | None = None,
     state_file: Path | None = None,
 ) -> RunResult:
-    """Execute one commit-chef run, advancing past no_change/failed targets.
+    """Execute one commit-chef run: write tests if untested, else optimize.
 
-    Stops as soon as ONE function is optimized, ``max_functions`` targets have
-    been checked in this run, or no unprocessed functions remain. Every checked
-    ``no_change`` and ``failed`` hash is recorded in ``current_state``.
+    Each run picks an unprocessed function, checks via ``pytest-cov`` whether
+    that function's body lines are actually executed by tests, and:
+      - If NOT tested: runs ``test_writer.py`` for ONLY this function (opens
+        at most 1 test-only PR or records ``test_failed`` and stops).
+      - If tested: runs the optimize flow (up to ``max_functions`` tested
+        targets until 1 is optimized, with optional comment fallback).
     """
     attempts_limit = max_attempts if max_attempts is not None else config.max_attempts
     functions_limit = (
@@ -370,8 +383,10 @@ def run_optimizer(
         if state is not None
         else load_state_from_git(repo_root, branch=config.state_branch)
     )
+    reconciled_count = reconcile_test_pr_states(current_state, pr_statuses or {})
+    state_export_path = state_file if state_file is not None else None
 
-    # Step 1: Ensure at least one unprocessed function exists before running baseline.
+    # Step 1: Pick the next unprocessed function (even if its file has no tests yet).
     first_target = pick_next_target(
         repo_root=repo_root,
         config=config,
@@ -381,26 +396,82 @@ def run_optimizer(
         result = RunResult(
             status="no_targets",
             dry_run=dry_run,
-            reason="No unprocessed functions in tested target files.",
+            reason="No unprocessed functions in target files.",
         )
-        _export_outputs(result, current_state, result_file, state_file, dry_run)
+        _export_outputs(
+            result,
+            current_state,
+            result_file,
+            state_export_path if reconciled_count > 0 else None,
+            dry_run,
+        )
         return result
 
-    # Step 2: Run baseline ruff and pytest ONCE before touching anything.
-    baseline = run_baseline(repo_root, config)
-    if not baseline.ok:
+    # Step 2: Run baseline ruff + pytest with coverage (exit code 5 allowed at baseline).
+    baseline_cov = run_baseline_with_coverage(repo_root, config)
+    if not baseline_cov.validation.ok:
         result = RunResult(
             status="baseline_failed",
             dry_run=dry_run,
             file_path=first_target.file_path,
             qualname=first_target.qualname,
             code_hash=first_target.code_hash,
-            reason=f"Baseline {baseline.stage} failed:\n{baseline.error}",
+            reason=(
+                f"Baseline {baseline_cov.validation.stage} failed:\n"
+                f"{baseline_cov.validation.error}"
+            ),
         )
+        _export_outputs(
+            result,
+            current_state,
+            result_file,
+            state_export_path if reconciled_count > 0 else None,
+            dry_run,
+        )
+        return result
+
+    # Step 3: Check whether THIS function's body lines were executed by tests.
+    if not is_function_covered(first_target, baseline_cov.executed_lines, repo_root):
+        outcome = run_test_writer(
+            repo_root=repo_root,
+            target=first_target,
+            config=config,
+            llm_client=llm_client,
+            dry_run=dry_run,
+            max_attempts=attempts_limit,
+        )
+        current_state.record(outcome.state_entry)
+        if outcome.ok:
+            result = RunResult(
+                status="test_pr_open",
+                dry_run=dry_run,
+                file_path=outcome.test_file,
+                qualname=first_target.qualname,
+                code_hash=first_target.code_hash,
+                reason=outcome.reason,
+                attempts=outcome.attempts,
+                branch_name=outcome.branch_name,
+                pr_title=build_test_pr_title(first_target),
+                pr_body=build_test_pr_body(
+                    first_target, outcome.test_file, outcome.reason, outcome.attempts
+                ),
+                state_entry=outcome.state_entry.to_dict(),
+            )
+        else:
+            result = RunResult(
+                status="test_failed",
+                dry_run=dry_run,
+                file_path=first_target.file_path,
+                qualname=first_target.qualname,
+                code_hash=first_target.code_hash,
+                reason=outcome.reason,
+                attempts=outcome.attempts,
+                state_entry=outcome.state_entry.to_dict(),
+            )
         _export_outputs(result, current_state, result_file, state_file, dry_run)
         return result
 
-    # Step 3-6: Try up to functions_limit targets until ONE succeeds.
+    # Step 4-6 (tested path): Try up to functions_limit COVERED targets until ONE succeeds.
     checked_summaries: list[dict[str, object]] = []
     checked_objects: list[TargetFunction] = []
     last_result: RunResult | None = None
@@ -408,6 +479,9 @@ def run_optimizer(
 
     for _ in range(functions_limit):
         if target is None:
+            break
+        # Never optimize an untested function; stop so the next run writes tests for it.
+        if not is_function_covered(target, baseline_cov.executed_lines, repo_root):
             break
 
         checked_objects.append(target)
@@ -573,6 +647,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path to write the updated state.json (skipped on --dry-run).",
     )
+    parser.add_argument(
+        "--pr-statuses-file",
+        type=Path,
+        default=None,
+        help="Optional JSON mapping pending test PR code hashes to merged/closed/open.",
+    )
     return parser.parse_args(argv)
 
 
@@ -584,6 +664,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = load_config(config_path)
+        pr_statuses = (
+            load_pr_statuses_file(args.pr_statuses_file)
+            if args.pr_statuses_file is not None
+            else {}
+        )
         llm_client: OptimizerLLM = FakeLLMClient() if args.dry_run else OpenAIOptimizerClient()
         result = run_optimizer(
             repo_root=repo_root,
@@ -592,6 +677,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             max_attempts=args.max_attempts,
             max_functions=args.max_functions,
+            pr_statuses=pr_statuses,
             result_file=args.result_file,
             state_file=args.state_file,
         )
