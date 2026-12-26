@@ -38,6 +38,7 @@ class _ScriptedTestLLM:
     def __init__(self, responses: list[TestGenerationResult]) -> None:
         self._responses = list(responses)
         self.received_errors: list[str | None] = []
+        self.received_contexts: list[str | None] = []
 
     def optimize(self, target: TargetFunction, last_error: str | None = None):
         raise AssertionError("optimize() must not be called during test writer tests")
@@ -47,8 +48,10 @@ class _ScriptedTestLLM:
         target: TargetFunction,
         module_import: str,
         last_error: str | None = None,
+        context: str | None = None,
     ) -> TestGenerationResult:
         self.received_errors.append(last_error)
+        self.received_contexts.append(context)
         return self._responses.pop(0)
 
 
@@ -280,3 +283,52 @@ def test_verify_written_tests_annotates_e402_after_sys_modules_stub(tmp_path: Pa
 
     assert res.ok
     assert "from calc import double  # noqa: E402" in test_file.read_text(encoding="utf-8")
+
+
+def test_extract_target_context_includes_imports_class_init_and_skips_secrets(
+    tmp_path: Path,
+) -> None:
+    from optimizer.test_writer import extract_target_context
+
+    _write(tmp_path / "tests/conftest.py", "# shared fixtures\n")
+    _write(
+        tmp_path / "src/svc/auth.py",
+        "from dataclasses import dataclass\n"
+        "\n"
+        "API_KEY = 'never-include-me'\n"
+        "DEFAULT_ROLE = 'member'\n"
+        "\n"
+        "@dataclass\n"
+        "class User:\n"
+        "    name: str\n"
+        "\n"
+        "def helper(name: str) -> str:\n"
+        '    """Normalize a display name."""\n'
+        "    return name.strip()\n"
+        "\n"
+        "class AuthService:\n"
+        "    def __init__(self, prefix: str) -> None:\n"
+        "        self.prefix = prefix\n"
+        "\n"
+        "    def build_user(self, raw: str) -> User:\n"
+        "        _ = API_KEY\n"
+        "        return User(name=helper(f'{self.prefix}:{DEFAULT_ROLE}:{raw}'))\n",
+    )
+    from optimizer.scanner import scan_candidates
+
+    cfg = OptimizerConfig(target_dirs=("src",), test_dirs=("tests",), min_lines=2)
+    target = next(
+        c for c in scan_candidates(tmp_path, cfg) if c.qualname == "AuthService.build_user"
+    )
+
+    ctx = extract_target_context(tmp_path, target, cfg)
+    assert "from dataclasses import dataclass" in ctx
+    assert "class AuthService:" in ctx
+    assert "def __init__(self, prefix: str) -> None:" in ctx
+    assert "class User:" in ctx
+    assert "def helper(name: str) -> str:" in ctx
+    assert "DEFAULT_ROLE = 'member'" in ctx
+    assert "tests/conftest.py exists" in ctx
+    # Secret-like constant names are never echoed.
+    assert "never-include-me" not in ctx
+    assert "API_KEY" not in ctx

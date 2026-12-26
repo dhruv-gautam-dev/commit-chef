@@ -226,6 +226,12 @@ jobs:
             fi
           fi
 
+          # Ensure SQLAlchemy asyncio extra (greenlet) is available in CI if a target repo
+          # listed `sqlalchemy` without `[asyncio]` in its requirements.
+          if python -c "import sqlalchemy" 2>/dev/null && ! python -c "import greenlet" 2>/dev/null; then
+            python -m pip install greenlet
+          fi
+
       - name: Run commit-chef (NO GitHub token in environment)
         if: steps.preflight.outputs.skip != 'true'
         id: optimize

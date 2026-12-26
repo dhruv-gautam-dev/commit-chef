@@ -79,9 +79,18 @@ Rules you MUST follow:
 5. Output raw, valid, clean Python code formatted for Ruff (line length <= 100, sorted imports,
    `from __future__ import annotations`, no unused imports or variables). Do NOT wrap `test_code`
    in Markdown code fences (no triple backticks).
-6. If you must set `os.environ` or stub `sys.modules` before importing the target module, either
-   put the import INSIDE the test function/fixture OR append `# noqa: E402` to that import line.
-7. Never include secrets, credentials, or `.env` references.
+6. If importing the target module raises a missing-env error (`ValidationError`, `KeyError`,
+   `ValueError` for `DATABASE_URL`, `SECRET_KEY`, `API_KEY`, etc.), set harmless dummy values via
+   `os.environ.setdefault(...)` BEFORE importing the target module, and either put the import
+   INSIDE the test function/fixture OR append `# noqa: E402` to that import line.
+   Do NOT stub compiled runtime dependencies like `greenlet` with `MagicMock()`.
+7. For `async def` functions, do NOT assume `pytest-asyncio` is installed. Write synchronous
+   `def test_...():` functions and call `asyncio.run(...)` from Python's built-in `asyncio`.
+8. Mock dependencies at the EXACT import path shown in the module imports context (for example,
+   `patch("pkg.module.helper")`). For class methods, construct the instance using the provided
+   `__init__` signature (or `object.__new__(ClassName)` / `MagicMock(spec=...)` if `__init__`
+   connects to live services).
+9. Never include secrets, credentials, or `.env` references.
 """
 
 
@@ -161,18 +170,42 @@ def build_test_writer_prompt(
     target: TargetFunction,
     module_import: str,
     last_error: str | None = None,
+    context: str | None = None,
 ) -> str:
     """Build a minimal, secret-free prompt for generating unit tests for one function."""
     parts = [
         f"Source file: {target.file_path}",
         f"Module import path: {module_import}",
         f"Target function: {target.qualname}",
-        "",
-        "Function source to test (cover normal, edge, and error cases; mock network/DB calls):",
-        "```python",
-        target.source.rstrip(),
-        "```",
+        f"Is async: {target.is_async}",
     ]
+    if context and context.strip():
+        parts.extend(
+            [
+                "",
+                "Module context (imports, class header, and referenced same-file defs):",
+                "```python",
+                context.strip(),
+                "```",
+            ]
+        )
+    parts.extend(
+        [
+            "",
+            "Function source to test (cover normal, edge, and error cases; mock network/DB):",
+            "```python",
+            target.source.rstrip(),
+            "```",
+        ]
+    )
+    if target.is_async:
+        parts.extend(
+            [
+                "",
+                "Note: Target is async. Use built-in `asyncio.run(...)` inside sync `def test_*()` "
+                "functions (do NOT use `@pytest.mark.asyncio`).",
+            ]
+        )
     if last_error:
         parts.extend(
             [
@@ -289,9 +322,12 @@ class OpenAIOptimizerClient:
         target: TargetFunction,
         module_import: str,
         last_error: str | None = None,
+        context: str | None = None,
     ) -> TestGenerationResult:
         """Ask the LLM to generate standalone offline pytest tests for ``target``."""
-        user_prompt = build_test_writer_prompt(target, module_import, last_error=last_error)
+        user_prompt = build_test_writer_prompt(
+            target, module_import, last_error=last_error, context=context
+        )
         return self._request_structured(
             TEST_WRITER_SYSTEM_PROMPT, user_prompt, TestGenerationResult
         )
@@ -343,6 +379,7 @@ class FakeLLMClient:
         target: TargetFunction,
         module_import: str,
         last_error: str | None = None,
+        context: str | None = None,
     ) -> TestGenerationResult:
         """Return a deterministic offline test skeleton for ``--dry-run``."""
         return TestGenerationResult(

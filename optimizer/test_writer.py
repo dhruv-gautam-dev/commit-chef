@@ -145,6 +145,150 @@ def build_test_file_path(
     return full_candidate
 
 
+_SECRET_NAME_RE = re.compile(r"(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)", re.IGNORECASE)
+
+
+def _node_source_slice(lines: list[str], node: ast.AST) -> str:
+    start = getattr(node, "lineno", None)
+    end = getattr(node, "end_lineno", None)
+    if not isinstance(start, int) or not isinstance(end, int):
+        return ""
+    return "".join(lines[start - 1 : end]).rstrip()
+
+
+def _format_function_header(lines: list[str], node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Return a concise function header (def line through closing colon + docstring)."""
+    if node.body:
+        end_line = node.body[0].lineno - 1
+        if end_line < node.lineno:
+            end_line = node.lineno
+    else:
+        end_line = node.end_lineno or node.lineno
+    header = "".join(lines[node.lineno - 1 : end_line]).rstrip()
+    doc = ast.get_docstring(node)
+    if doc:
+        first_line = doc.splitlines()[0].strip()
+        indent = " " * (node.col_offset + 4)
+        return f'{header}\n{indent}"""{first_line}"""\n{indent}...'
+    return f"{header}\n{' ' * (node.col_offset + 4)}..."
+
+
+def extract_target_context(
+    repo_root: Path,
+    target: TargetFunction,
+    config: OptimizerConfig,
+    max_chars: int = 3500,
+) -> str:
+    """Extract compact, secret-free AST context from ``target``'s source file only.
+
+    Includes:
+      - Top-level ``import`` / ``from ... import`` lines (exact mock paths).
+      - Enclosing class header & ``__init__`` (when ``target`` is a class method).
+      - Referenced same-file helper signatures & class/schema definitions
+        (skipping any constant name matching secret keywords).
+      - Whether ``<test_dir>/conftest.py`` exists (without reading its contents).
+    """
+    source_path = repo_root / target.file_path
+    try:
+        raw_text = source_path.read_text(encoding="utf-8")
+        tree = ast.parse(raw_text, filename=target.file_path)
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return ""
+
+    lines = raw_text.splitlines(keepends=True)
+    sections: list[str] = []
+
+    # 1. Top-level imports (exact lines so LLM uses accurate mock paths).
+    import_lines = [
+        _node_source_slice(lines, node)
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+    ]
+    if import_lines:
+        sections.append("# Top-level imports\n" + "\n".join(import_lines))
+
+    # 2. Collect referenced identifier names inside target's AST.
+    target_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    enclosing_class: ast.ClassDef | None = None
+    for node in tree.body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.lineno == target.start_line
+            and node.name == target.name
+        ):
+            target_node = node
+            break
+        if isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if (
+                    isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and child.lineno == target.start_line
+                    and child.name == target.name
+                ):
+                    target_node = child
+                    enclosing_class = node
+                    break
+            if target_node is not None:
+                break
+
+    referenced: set[str] = set()
+    if target_node is not None:
+        for child in ast.walk(target_node):
+            if isinstance(child, ast.Name):
+                referenced.add(child.id)
+
+    # 3. Enclosing class header & __init__ signature for class methods.
+    if enclosing_class is not None:
+        class_parts = [f"class {enclosing_class.name}:"]
+        if enclosing_class.bases:
+            bases = ", ".join(ast.unparse(b) for b in enclosing_class.bases)
+            class_parts = [f"class {enclosing_class.name}({bases}):"]
+        for item in enclosing_class.body:
+            if (
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and item.name == "__init__"
+            ):
+                class_parts.append(_node_source_slice(lines, item))
+                break
+        sections.append("# Enclosing class\n" + "\n".join(class_parts))
+
+    # 4. Same-file referenced helper/class definitions (never secret-like constants).
+    ref_blocks: list[str] = []
+    for node in tree.body:
+        if node is target_node or node is enclosing_class:
+            continue
+        if isinstance(node, ast.ClassDef) and node.name in referenced:
+            snippet = _node_source_slice(lines, node)
+            if len(snippet) > 900:
+                snippet = f"class {node.name}: ..."
+            ref_blocks.append(snippet)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in referenced:
+            ref_blocks.append(_format_function_header(lines, node))
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if (
+                    isinstance(tgt, ast.Name)
+                    and tgt.id in referenced
+                    and not _SECRET_NAME_RE.search(tgt.id)
+                ):
+                    ref_blocks.append(_node_source_slice(lines, node))
+                    break
+    if ref_blocks:
+        sections.append("# Referenced same-file definitions\n" + "\n\n".join(ref_blocks))
+
+    # 5. Note if <test_dir>/conftest.py exists (do not read contents).
+    if config.test_dirs:
+        test_dir = normalize_rel_path(config.test_dirs[0])
+        conftest_path = repo_root / test_dir / "conftest.py"
+        if conftest_path.is_file():
+            sections.append(f"# Note: {test_dir}/conftest.py exists in this repo")
+
+    context = "\n\n".join(sections).strip()
+    if len(context) > max_chars:
+        context = context[:max_chars].rstrip() + "\n# ...(context truncated)..."
+    return context
+
+
 def infer_module_import(target: TargetFunction) -> str:
     """Infer a Python import path from ``target.file_path``."""
     posix = PurePosixPath(normalize_rel_path(target.file_path))
@@ -406,12 +550,18 @@ def run_test_writer(
     test_path = build_test_file_path(target, repo_root, config)
     rel_test_path = normalize_rel_path(test_path.relative_to(repo_root))
     module_import = infer_module_import(target)
+    module_context = extract_target_context(repo_root, target, config)
     last_error: str | None = None
     attempts_used = 0
 
     for attempt in range(1, attempts_limit + 1):
         attempts_used = attempt
-        llm_res = write_tests_fn(target, module_import, last_error=last_error)
+        llm_res = write_tests_fn(
+            target,
+            module_import,
+            last_error=last_error,
+            context=module_context,
+        )
 
         try:
             cleaned_code = validate_generated_test_ast(llm_res.test_code)

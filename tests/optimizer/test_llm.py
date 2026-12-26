@@ -148,3 +148,33 @@ def test_fake_llm_client_dry_run_behavior() -> None:
     other_res = fake.optimize(_sample_target(name="other_fn", body="def other_fn():\n    pass\n"))
     assert other_res.changed is False
     assert other_res.updated_code == ""
+
+
+def test_build_test_writer_prompt_includes_context_and_async_guidance() -> None:
+    from optimizer.llm import TEST_WRITER_SYSTEM_PROMPT, build_test_writer_prompt
+
+    async_target = TargetFunction(
+        file_path="app/auth.py",
+        name="login",
+        qualname="login",
+        start_line=1,
+        decorator_start_line=1,
+        end_line=3,
+        indent="",
+        source="async def login(x: int) -> int:\n    return x\n",
+        body_source="async def login(x: int) -> int:\n    return x\n",
+        code_hash="abcd1234",
+        is_async=True,
+        signature_dump="async:login:...",
+        test_files=(),
+        body_lines=(2,),
+    )
+    prompt = build_test_writer_prompt(
+        async_target,
+        module_import="app.auth",
+        context="# Top-level imports\nimport httpx\n",
+    )
+    assert "Module context" in prompt
+    assert "import httpx" in prompt
+    assert "asyncio.run" in prompt
+    assert "asyncio.run" in TEST_WRITER_SYSTEM_PROMPT
