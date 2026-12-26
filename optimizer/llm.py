@@ -79,7 +79,9 @@ Rules you MUST follow:
 5. Output raw, valid, clean Python code formatted for Ruff (line length <= 100, sorted imports,
    `from __future__ import annotations`, no unused imports or variables). Do NOT wrap `test_code`
    in Markdown code fences (no triple backticks).
-6. Never include secrets, credentials, or `.env` references.
+6. If you must set `os.environ` or stub `sys.modules` before importing the target module, either
+   put the import INSIDE the test function/fixture OR append `# noqa: E402` to that import line.
+7. Never include secrets, credentials, or `.env` references.
 """
 
 

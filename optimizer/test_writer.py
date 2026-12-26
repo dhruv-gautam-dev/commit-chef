@@ -251,6 +251,42 @@ def build_test_pr_body(
     )
 
 
+_E402_BLOCK_RE = re.compile(
+    r"E402\b.*?\n\s*-->\s+[^:\r\n]+:(\d+):\d+",
+    re.DOTALL,
+)
+
+
+def _annotate_e402_lines(test_file: Path, ruff_output: str) -> bool:
+    """Append ``# noqa: E402`` to generated-test import lines placed after mocks/env setup.
+
+    Ensures generated tests that stub ``sys.modules`` or ``os.environ`` before
+    importing the target module also pass the repository's own ``ruff check .``
+    on future baseline runs.
+    """
+    line_numbers = {int(match.group(1)) for match in _E402_BLOCK_RE.finditer(ruff_output)}
+    if not line_numbers:
+        return False
+
+    lines = test_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    changed = False
+    for lineno in sorted(line_numbers):
+        if not (1 <= lineno <= len(lines)):
+            continue
+        raw = lines[lineno - 1]
+        if "noqa" in raw:
+            continue
+        eol = "\r\n" if raw.endswith("\r\n") else ("\n" if raw.endswith("\n") else "")
+        body = raw[: -len(eol)] if eol else raw
+        if body.lstrip().startswith(("import ", "from ")):
+            lines[lineno - 1] = f"{body}  # noqa: E402{eol}"
+            changed = True
+
+    if changed:
+        test_file.write_text("".join(lines), encoding="utf-8")
+    return changed
+
+
 def verify_written_tests(
     repo_root: Path,
     target: TargetFunction,
@@ -277,6 +313,14 @@ def verify_written_tests(
         timeout_seconds=config.ruff_timeout_seconds,
         max_error_chars=config.max_error_chars,
     )
+    if not ruff_res.ok and "E402" in ruff_res.error:
+        if _annotate_e402_lines(test_file, ruff_res.error):
+            ruff_res = run_ruff(
+                repo_root=repo_root,
+                target_paths=[rel_test],
+                timeout_seconds=config.ruff_timeout_seconds,
+                max_error_chars=config.max_error_chars,
+            )
     if not ruff_res.ok:
         return ruff_res
 
