@@ -24,26 +24,14 @@ def sum_even_squares(numbers: list[int]) -> int:
 
 
 def summarize_scores(scores: list[float]) -> dict[str, float]:
-    """Return basic summary statistics for a non-empty list of numeric scores."""
     if not scores:
         raise ValueError("scores must not be empty")
 
-    minimum = scores[0]
-    maximum = scores[0]
-    total = 0.0
-    for score in scores:
-        if score < minimum:
-            minimum = score
-        if score > maximum:
-            maximum = score
-        total += score
-
-    count = len(scores)
     return {
-        "count": float(count),
-        "min": float(minimum),
-        "max": float(maximum),
-        "avg": total / count,
+        "count": float(len(scores)),
+        "min": float(min(scores)),
+        "max": float(max(scores)),
+        "avg": sum(scores) / len(scores),
     }
 
 
