@@ -153,14 +153,33 @@ def infer_module_import(target: TargetFunction) -> str:
     return ".".join(parts)
 
 
-def validate_generated_test_ast(test_code: str) -> None:
-    """Ensure generated test code parses cleanly and defines at least one test."""
+_FENCE_RE = re.compile(r"^\s*```(?:python|py)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_markdown_fences(code: str) -> str:
+    """Strip wrapping Markdown code fences if the LLM included them in JSON."""
+    cleaned = code.replace("\r\n", "\n").replace("\r", "\n").strip()
+    match = _FENCE_RE.match(cleaned)
+    if match:
+        return match.group(1)
+    return cleaned
+
+
+def validate_generated_test_ast(test_code: str) -> str:
+    """Sanitize outer fences, verify valid syntax, and confirm at least one test."""
     if not test_code or not test_code.strip():
         raise TestWriterError("LLM returned empty test_code")
+    cleaned = _strip_markdown_fences(test_code)
     try:
-        tree = ast.parse(test_code)
+        tree = ast.parse(cleaned)
     except SyntaxError as exc:
-        raise TestWriterError(f"Generated test code has invalid Python syntax: {exc}") from exc
+        lines = cleaned.split("\n")
+        lineno = exc.lineno or 0
+        bad_line = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
+        detail = f" -> {bad_line!r}" if bad_line else ""
+        raise TestWriterError(
+            f"Generated test code has invalid Python syntax at line {lineno}: {exc.msg}{detail}"
+        ) from exc
 
     has_test = any(
         isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
@@ -168,6 +187,7 @@ def validate_generated_test_ast(test_code: str) -> None:
     )
     if not has_test:
         raise TestWriterError("Generated test code must define at least one test_* function")
+    return cleaned
 
 
 def write_new_test_file(path: Path, test_code: str) -> None:
@@ -342,8 +362,8 @@ def run_test_writer(
         llm_res = write_tests_fn(target, module_import, last_error=last_error)
 
         try:
-            validate_generated_test_ast(llm_res.test_code)
-            write_new_test_file(test_path, llm_res.test_code)
+            cleaned_code = validate_generated_test_ast(llm_res.test_code)
+            write_new_test_file(test_path, cleaned_code)
         except TestWriterError as exc:
             delete_test_file(test_path)
             last_error = f"Test generation error: {exc}"

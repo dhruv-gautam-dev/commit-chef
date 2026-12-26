@@ -76,8 +76,9 @@ Rules you MUST follow:
    `monkeypatch` (pytest runs with NO API keys, NO tokens, and NO live network access).
 3. Test ONLY the given function (do not edit or propose changes to source code or other tests).
 4. Make sure the tests actually CALL and execute the target function's body lines.
-5. Output valid, clean Python code formatted for Ruff (line length <= 100, sorted imports,
-   `from __future__ import annotations`, no unused imports or variables).
+5. Output raw, valid, clean Python code formatted for Ruff (line length <= 100, sorted imports,
+   `from __future__ import annotations`, no unused imports or variables). Do NOT wrap `test_code`
+   in Markdown code fences (no triple backticks).
 6. Never include secrets, credentials, or `.env` references.
 """
 

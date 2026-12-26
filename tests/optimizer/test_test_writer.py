@@ -92,8 +92,11 @@ def test_write_new_test_file_refuses_to_overwrite(tmp_path: Path) -> None:
 
 
 def test_validate_generated_test_ast_checks_syntax_and_test_func() -> None:
-    validate_generated_test_ast("def test_example() -> None:\n    assert True\n")
-    with pytest.raises(TestWriterError, match="invalid Python syntax"):
+    cleaned = validate_generated_test_ast(
+        "```python\ndef test_example() -> None:\n    assert True\n```\n"
+    )
+    assert cleaned.startswith("def test_example")
+    with pytest.raises(TestWriterError, match=r"invalid Python syntax at line 1.*def test_bad"):
         validate_generated_test_ast("def test_bad(:\n")
     with pytest.raises(TestWriterError, match="at least one test_"):
         validate_generated_test_ast("def helper() -> int:\n    return 1\n")
