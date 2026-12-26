@@ -205,3 +205,39 @@ def test_run_test_writer_dry_run_cleans_up_temp_file(tmp_path: Path) -> None:
     assert outcome.state_entry.status == "test_pr_open"
     assert outcome.state_entry.branch is None
     assert not (tmp_path / outcome.test_file).exists()
+
+
+def test_verify_written_tests_auto_fixes_unused_import(tmp_path: Path) -> None:
+    src = _write(
+        tmp_path / "src/calc.py",
+        "def double(x: int) -> int:\n    res = x * 2\n    return res\n",
+    )
+    test_file = _write(
+        tmp_path / "tests/test_calc_double.py",
+        "from __future__ import annotations\n"
+        "\n"
+        "from unittest.mock import MagicMock, patch\n"
+        "\n"
+        "\n"
+        "def test_double() -> None:\n"
+        "    with patch('builtins.abs', return_value=2):\n"
+        "        assert abs(-2) == 2\n",
+    )
+    cfg = OptimizerConfig(target_dirs=("src",), test_dirs=("tests",), min_lines=3)
+    target = pick_next_target(tmp_path, cfg)
+    assert target is not None
+
+    exec_map = {_normalize_cov_path(src): set(target.body_lines)}
+    with (
+        patch(
+            "optimizer.test_writer.run_pytest_with_coverage",
+            return_value=CoverageResult(ValidationResult(True, "ok"), exec_map),
+        ),
+        patch("optimizer.test_writer.run_pytest", return_value=ValidationResult(True, "ok")),
+    ):
+        res = verify_written_tests(tmp_path, target, test_file, cfg, repeats=3)
+
+    assert res.ok
+    cleaned = test_file.read_text(encoding="utf-8")
+    assert "MagicMock" not in cleaned
+    assert "from unittest.mock import patch" in cleaned

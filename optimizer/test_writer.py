@@ -46,6 +46,7 @@ from optimizer.validator import (
     run_pytest,
     run_pytest_with_coverage,
     run_ruff,
+    run_ruff_fix,
 )
 
 
@@ -263,6 +264,13 @@ def verify_written_tests(
         return syntax_res
 
     rel_test = normalize_rel_path(test_file.resolve().relative_to(repo_root.resolve()))
+    # Auto-fix safe lint slips (e.g. unused or unsorted imports) on the new file only.
+    run_ruff_fix(
+        repo_root=repo_root,
+        target_paths=[rel_test],
+        timeout_seconds=config.ruff_timeout_seconds,
+        max_error_chars=config.max_error_chars,
+    )
     ruff_res = run_ruff(
         repo_root=repo_root,
         target_paths=[rel_test],

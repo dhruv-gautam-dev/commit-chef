@@ -196,6 +196,32 @@ def run_ruff(
     )
 
 
+def run_ruff_fix(
+    repo_root: Path,
+    target_paths: list[str],
+    timeout_seconds: int = 60,
+    max_error_chars: int = 4000,
+) -> ValidationResult:
+    """Run safe ``ruff check --fix`` on explicit ``target_paths`` only (sanitized env).
+
+    Never passes ``--unsafe-fixes`` and refuses empty ``target_paths`` so it
+    can only clean trivial LLM slips (e.g. unused or unsorted imports) in the
+    target file. Exit code ``1`` is allowed because unfixable errors are
+    caught by the strict ``run_ruff`` check immediately afterward.
+    """
+    if not target_paths:
+        raise ValueError("run_ruff_fix requires explicit target_paths")
+    cmd = [sys.executable, "-m", "ruff", "check", "--fix", *target_paths]
+    return _run_tool(
+        command=cmd,
+        stage="ruff",
+        repo_root=repo_root,
+        timeout_seconds=timeout_seconds,
+        max_error_chars=max_error_chars,
+        ok_returncodes=(0, 1),
+    )
+
+
 def run_pytest(
     repo_root: Path,
     test_paths: list[str] | None = None,
