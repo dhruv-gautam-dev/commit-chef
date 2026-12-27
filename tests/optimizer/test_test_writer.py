@@ -332,3 +332,53 @@ def test_extract_target_context_includes_imports_class_init_and_skips_secrets(
     # Secret-like constant names are never echoed.
     assert "never-include-me" not in ctx
     assert "API_KEY" not in ctx
+
+
+def test_verify_written_tests_auto_shims_missing_import_env_var(tmp_path: Path) -> None:
+    from optimizer.test_writer import _detect_missing_env_var
+
+    # Only triggers on collection errors, never on runtime assertions.
+    err_msg = (
+        "ERROR collecting tests/test_chat.py\n"
+        "ValueError: GEMINI_API_KEY environment variable is not set."
+    )
+    assert _detect_missing_env_var(err_msg) == "GEMINI_API_KEY"
+    assert (
+        _detect_missing_env_var("ValueError: GEMINI_API_KEY environment variable is not set.")
+        is None
+    )
+
+    _write(tmp_path / "ruff.toml", '[lint]\nselect = ["E4", "E7", "E9", "F"]\n')
+    src = _write(
+        tmp_path / "src/chat.py",
+        "def fetch_profile(user_id: str) -> str:\n    return user_id.strip()\n",
+    )
+    test_file = _write(
+        tmp_path / "tests/test_chat_fetch_profile.py",
+        "from __future__ import annotations\n"
+        "\n"
+        "from chat import fetch_profile\n"
+        "\n"
+        "\n"
+        "def test_fetch_profile() -> None:\n"
+        "    assert fetch_profile('u1') == 'u1'\n",
+    )
+    cfg = OptimizerConfig(target_dirs=("src",), test_dirs=("tests",), min_lines=2)
+    target = pick_next_target(tmp_path, cfg)
+    assert target is not None
+
+    exec_map = {_normalize_cov_path(src): set(target.body_lines)}
+    cov_outcomes = [
+        CoverageResult(ValidationResult(False, "pytest", err_msg), {}),
+        CoverageResult(ValidationResult(True, "ok"), exec_map),
+    ]
+    with (
+        patch("optimizer.test_writer.run_pytest_with_coverage", side_effect=cov_outcomes),
+        patch("optimizer.test_writer.run_pytest", return_value=ValidationResult(True, "ok")),
+    ):
+        res = verify_written_tests(tmp_path, target, test_file, cfg, repeats=3)
+
+    assert res.ok
+    updated = test_file.read_text(encoding="utf-8")
+    assert 'os.environ.setdefault("GEMINI_API_KEY", "test-gemini-api-key")' in updated
+    assert "from chat import fetch_profile" in updated

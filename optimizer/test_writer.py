@@ -431,20 +431,81 @@ def _annotate_e402_lines(test_file: Path, ruff_output: str) -> bool:
     return changed
 
 
-def verify_written_tests(
-    repo_root: Path,
-    target: TargetFunction,
-    test_file: Path,
-    config: OptimizerConfig,
-    repeats: int = 3,
-) -> ValidationResult:
-    """Verify a newly generated test file (syntax, ruff, 3x pytest + coverage, full suite)."""
-    syntax_res = check_syntax(test_file)
-    if not syntax_res.ok:
-        return syntax_res
+_MISSING_ENV_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b([A-Z][A-Z0-9_]{2,})\s+environment variable is not set\b"),
+    re.compile(r"\b([A-Z][A-Z0-9_]{2,})\s+env(?:ironment)?\s+var(?:iable)?\s+(?:is\s+)?missing\b"),
+    re.compile(r"os\.environ\[['\"]([A-Z][A-Z0-9_]{2,})['\"]\]"),
+    re.compile(r"KeyError:\s*['\"]([A-Z][A-Z0-9_]{2,})['\"]"),
+    re.compile(r"\b([A-Z][A-Z0-9_]{2,})\s*\n\s*Field required\b"),
+)
 
-    rel_test = normalize_rel_path(test_file.resolve().relative_to(repo_root.resolve()))
-    # Auto-fix safe lint slips (e.g. unused or unsorted imports) on the new file only.
+
+def _detect_missing_env_var(pytest_output: str) -> str | None:
+    """Extract a missing uppercase env var name from a pytest collection error.
+
+    Strictly requires ``ERROR collecting`` so runtime test assertions are never
+    auto-shimmed — only import-time environment checks in brand-new test files.
+    """
+    if "ERROR collecting" not in pytest_output:
+        return None
+    for pattern in _MISSING_ENV_PATTERNS:
+        match = pattern.search(pytest_output)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _dummy_env_value(var_name: str) -> str:
+    """Return a harmless placeholder value matching common env var naming."""
+    upper = var_name.upper()
+    if "DATABASE_URL" in upper or "DB_URL" in upper:
+        return "sqlite+aiosqlite:///:memory:"
+    if upper.endswith("_URL"):
+        return "https://example.invalid"
+    return f"test-{var_name.lower().replace('_', '-')}"
+
+
+def _inject_env_default(test_file: Path, var_name: str) -> bool:
+    """Insert ``os.environ.setdefault(var_name, dummy)`` before imports in a new test file."""
+    content = test_file.read_text(encoding="utf-8")
+    if f'setdefault("{var_name}"' in content or f"setdefault('{var_name}'" in content:
+        return False
+
+    dummy_val = _dummy_env_value(var_name)
+    stmt = f'os.environ.setdefault("{var_name}", "{dummy_val}")'
+    lines = content.splitlines(keepends=True)
+
+    # Keep `from __future__ import ...` strictly at the top (Python syntax requirement).
+    insert_at = 0
+    while insert_at < len(lines):
+        stripped = lines[insert_at].strip()
+        if (
+            not stripped
+            or stripped.startswith("#")
+            or stripped.startswith("from __future__ import ")
+        ):
+            insert_at += 1
+        else:
+            break
+
+    has_os_import = bool(re.search(r"^\s*import\s+os\b", content, re.MULTILINE))
+    prefix_lines = [] if has_os_import else ["import os\n"]
+    prefix_lines.append(f"{stmt}\n")
+    if insert_at < len(lines) and lines[insert_at].strip():
+        prefix_lines.append("\n")
+
+    new_lines = [*lines[:insert_at], *prefix_lines, *lines[insert_at:]]
+    test_file.write_text("".join(new_lines), encoding="utf-8")
+    return True
+
+
+def _run_ruff_clean(
+    repo_root: Path,
+    test_file: Path,
+    rel_test: str,
+    config: OptimizerConfig,
+) -> ValidationResult:
+    """Run safe ``ruff check --fix``, annotate ``E402`` if needed, and verify."""
     run_ruff_fix(
         repo_root=repo_root,
         target_paths=[rel_test],
@@ -465,10 +526,30 @@ def verify_written_tests(
                 timeout_seconds=config.ruff_timeout_seconds,
                 max_error_chars=config.max_error_chars,
             )
+    return ruff_res
+
+
+def verify_written_tests(
+    repo_root: Path,
+    target: TargetFunction,
+    test_file: Path,
+    config: OptimizerConfig,
+    repeats: int = 3,
+    max_env_shims: int = 3,
+) -> ValidationResult:
+    """Verify a newly generated test file (syntax, ruff, 3x pytest + coverage, full suite)."""
+    syntax_res = check_syntax(test_file)
+    if not syntax_res.ok:
+        return syntax_res
+
+    rel_test = normalize_rel_path(test_file.resolve().relative_to(repo_root.resolve()))
+    ruff_res = _run_ruff_clean(repo_root, test_file, rel_test, config)
     if not ruff_res.ok:
         return ruff_res
 
     # Run 1: verify tests collect, pass, and execute target's body lines via pytest-cov.
+    # If collection fails strictly due to a missing import-time env var, inject a harmless
+    # dummy os.environ.setdefault(...) at the top of this new test file and re-verify.
     cov_parent = normalize_rel_path(PurePosixPath(target.file_path).parent) or "."
     cov_res = run_pytest_with_coverage(
         repo_root=repo_root,
@@ -478,6 +559,24 @@ def verify_written_tests(
         timeout_seconds=config.pytest_timeout_seconds,
         max_error_chars=config.max_error_chars,
     )
+    shims_applied = 0
+    while not cov_res.validation.ok and shims_applied < max_env_shims:
+        missing_var = _detect_missing_env_var(cov_res.validation.error)
+        if not missing_var or not _inject_env_default(test_file, missing_var):
+            break
+        shims_applied += 1
+        ruff_res = _run_ruff_clean(repo_root, test_file, rel_test, config)
+        if not ruff_res.ok:
+            return ruff_res
+        cov_res = run_pytest_with_coverage(
+            repo_root=repo_root,
+            cov_targets=[cov_parent],
+            test_paths=[rel_test],
+            allow_no_tests=False,
+            timeout_seconds=config.pytest_timeout_seconds,
+            max_error_chars=config.max_error_chars,
+        )
+
     if not cov_res.validation.ok:
         return cov_res.validation
     if not is_function_covered(target, cov_res.executed_lines, repo_root):
