@@ -55,8 +55,4 @@ class ScoreStats:
 
     def count_above_threshold(self, scores: list[float]) -> int:
         """Count how many scores are strictly greater than ``self.threshold``."""
-        count = 0
-        for score in scores:
-            if score > self.threshold:
-                count += 1
-        return count
+        return sum(1 for score in scores if score > self.threshold)
